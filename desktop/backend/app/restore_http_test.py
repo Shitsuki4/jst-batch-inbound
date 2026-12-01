@@ -2,11 +2,15 @@
 """Restore HTTP wiring: confirm gate, pre-restore backup, write block while staged, cancel."""
 import json
 import os
+import sqlite3
 import tempfile
 import threading
 import unittest
+from unittest import mock
 import urllib.error
+import urllib.parse
 import urllib.request
+import zipfile
 
 _TMP = tempfile.TemporaryDirectory(prefix='jst-restore-http-')
 os.environ['JST_DB_DIR'] = _TMP.name
@@ -28,6 +32,7 @@ class RestoreHttpTest(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.http.shutdown(); cls.http.server_close()
+        server.STORE.db.close()
 
     def call(self, path, body=None):
         req = urllib.request.Request(self.base + path, headers={'Content-Type': 'application/json'},
@@ -40,6 +45,18 @@ class RestoreHttpTest(unittest.TestCase):
     def tearDown(self):
         self.call('/api/restore/cancel', {})
 
+    def make_zip(self, name):
+        path = os.path.join(_TMP.name, name)
+        backup_dir = os.path.join(server.BACKUPS.root, self.bid)
+        with zipfile.ZipFile(path, 'w') as z:
+            for member in os.listdir(backup_dir):
+                z.write(os.path.join(backup_dir, member), 'backup/' + member)
+        return path
+
+    def assert_not_staged(self):
+        self.assertFalse(os.path.exists(os.path.join(_TMP.name, restore.PENDING)))
+        self.assertFalse(os.path.exists(os.path.join(_TMP.name, restore.PENDING_TMP)))
+
     def test_list_and_preview(self):
         r = self.call('/api/restore/list')
         self.assertTrue(r['ok'], r); self.assertFalse(r['pending'])
@@ -47,6 +64,81 @@ class RestoreHttpTest(unittest.TestCase):
         p = self.call('/api/restore/preview?id=' + self.bid)
         self.assertTrue(p['ok'], p); self.assertTrue(p['verify']['ok'], p)
         self.assertFalse(self.call('/api/restore/preview?id=../x')['ok'])
+
+    def test_zip_preview_uses_folder_validation_and_preview(self):
+        path = self.make_zip('api-preview.zip')
+        folder = self.call('/api/restore/preview?id=' + self.bid)
+        p = self.call('/api/restore/preview?path=' + urllib.parse.quote(path))
+        self.assertTrue(p['ok'], p)
+        self.assertTrue(p['verify']['ok'], p)
+        self.assertIsNotNone(p['preview'], p)
+        self.assertIn('dbs', p['preview'])
+        self.assertEqual(p['verify'], folder['verify'])
+        self.assertEqual(p['preview'], folder['preview'])
+        self.assert_not_staged()
+
+    def test_stage_accepts_manifest_path(self):
+        path = os.path.join(server.BACKUPS.root, self.bid, 'manifest.json')
+        p = self.call('/api/restore/preview?path=' + urllib.parse.quote(path))
+        self.assertTrue(p['verify']['ok'], p)
+        r = self.call('/api/restore/stage', {'path': path, 'confirm': '恢复'})
+        self.assertTrue(r['ok'], r)
+        self.assertTrue(r['pending'], r)
+
+    def test_invalid_zip_preview_and_execution_are_refused(self):
+        path = os.path.join(_TMP.name, 'invalid.zip')
+        with zipfile.ZipFile(path, 'w') as z:
+            z.writestr('manifest.json', '[]')
+        p = self.call('/api/restore/preview?path=' + urllib.parse.quote(path))
+        self.assertTrue(p['ok'], p)
+        self.assertFalse(p['verify']['ok'], p)
+        self.assertIsNone(p['preview'], p)
+        self.assertTrue(p['verify']['errors'], p)
+        with mock.patch.object(server.BACKUPS, 'create') as create:
+            r = self.call('/api/restore/stage', {'path': path, 'confirm': '恢复'})
+            create.assert_not_called()
+        self.assertFalse(r['ok'], r)
+        self.assert_not_staged()
+
+    def test_execution_rechecks_zip_changed_after_preview(self):
+        path = self.make_zip('changed-after-api-preview.zip')
+        p = self.call('/api/restore/preview?path=' + urllib.parse.quote(path))
+        self.assertTrue(p['verify']['ok'], p)
+        backup_dir = os.path.join(server.BACKUPS.root, self.bid)
+        with zipfile.ZipFile(path, 'w') as z:
+            for name in os.listdir(backup_dir):
+                if name == 'jst.db':
+                    z.writestr('backup/' + name, b'changed after preview')
+                else:
+                    z.write(os.path.join(backup_dir, name), 'backup/' + name)
+        with mock.patch.object(server.BACKUPS, 'create') as create:
+            r = self.call('/api/restore/stage', {'path': path, 'confirm': '恢复'})
+            create.assert_not_called()
+        self.assertFalse(r['ok'], r)
+        self.assertIn('校验', r['msg'])
+        self.assert_not_staged()
+
+    def test_execution_rechecks_unreadable_inbound_records(self):
+        path = self.make_zip('inbound-read-error.zip')
+        p = self.call('/api/restore/preview?path=' + urllib.parse.quote(path))
+        self.assertEqual(p['preview']['inbound_check_errors'], [], p)
+        current = os.path.join(_TMP.name, 'joint_receipts.db')
+        with sqlite3.connect(current) as db:
+            db.execute('CREATE TABLE inbound_job (status TEXT)')
+            db.execute("INSERT INTO inbound_job VALUES ('complete')")
+        db.close()
+        try:
+            p = self.call('/api/restore/preview?path=' + urllib.parse.quote(path))
+            self.assertTrue(p['verify']['ok'], p)
+            self.assertTrue(p['preview']['inbound_check_errors'], p)
+            with mock.patch.object(server.BACKUPS, 'create') as create:
+                r = self.call('/api/restore/stage', {'path': path, 'confirm': '恢复'})
+                create.assert_not_called()
+            self.assertFalse(r['ok'], r)
+            self.assertIn('入库记录未能完整核对', r['msg'])
+            self.assert_not_staged()
+        finally:
+            os.remove(current)
 
     def test_stage_refused_without_confirm(self):
         for body in ({'id': self.bid}, {'id': self.bid, 'confirm': 'yes'}):

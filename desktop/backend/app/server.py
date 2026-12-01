@@ -2394,9 +2394,8 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/restore/preview":
                 with state_lock.released("backup-preview"):
                     src = restore_source(q)
-                    v = restore.verify(src) if os.path.isdir(src) else {"ok": True, "errors": []}
-                    pv = restore.preview(src, DATA) if os.path.isdir(src) else None
-                return self._ok(verify={"ok": v["ok"], "errors": v["errors"]}, preview=pv,
+                    inspected = restore.preview_source(src, DATA)
+                return self._ok(verify=inspected["verify"], preview=inspected["preview"],
                                 blockers=restore_blockers())
             if path == "/api/restore/result":
                 rp = os.path.join(DATA, restore.RESULT)
@@ -2427,6 +2426,16 @@ class Handler(BaseHTTPRequestHandler):
             src = restore_source(b)
         except Exception as e:
             return self._fail(str(e), code=400)
+        # Preview is advisory. Recheck the selected source immediately before
+        # creating the pre-restore backup, and stage() verifies it once more
+        # after extraction so a changed ZIP cannot bypass the gate.
+        inspected = restore.preview_source(src, DATA)
+        checked = inspected["verify"]
+        if not checked["ok"]:
+            return self._fail("备份校验失败，未恢复：" + "；".join(checked["errors"]))
+        check_errors = inspected["preview"]["inbound_check_errors"]
+        if check_errors:
+            return self._fail("入库记录未能完整核对，未恢复：" + "；".join(check_errors))
         try:
             pre = BACKUPS.create("pre-restore")
         except Exception as e:
