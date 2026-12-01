@@ -208,6 +208,8 @@ jobs:
           $exe = "desktop/tests/RecorderRegression/bin/Release/net10.0-windows/RecorderRegression.exe"
           & $exe --synthetic --output "$env:RUNNER_TEMP/recorder-synthetic"
           if ($LASTEXITCODE -ne 0) { throw "Synthetic recorder verification failed: $LASTEXITCODE" }
+          & $exe --continuous --output "$env:RUNNER_TEMP/recorder-continuous"
+          if ($LASTEXITCODE -ne 0) { throw "Continuous recording verification failed: $LASTEXITCODE" }
 
       - name: Build portable EXE package
         shell: pwsh
@@ -377,6 +379,7 @@ jobs:
             desktop/dist/SHA256SUMS.txt
             ${{ runner.temp }}/recorder-core/result.json
             ${{ runner.temp }}/recorder-synthetic/result.json
+            ${{ runner.temp }}/recorder-continuous/result.json
             desktop/build/verify/installer-report.json
             desktop/build/verify-deps/deps-installer-report.json
             desktop/build/verify-upgrade/upgrade-installer-report.json
