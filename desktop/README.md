@@ -374,6 +374,20 @@ SHA256，然后依次构建便携 ZIP、编译完整离线安装程序并跑安�
 标签构建会把它们发布到 Release（升级安装程序显示名 `收货小助手-<版本>-升级安装程序.exe`），并在
 Release 说明里写入运行组件要求。
 
+### 可选的 Windows 发布签名
+
+`desktop/sign-release.ps1` 会对三个安装程序做 Authenticode 签名，要求 SHA256 文件摘要算法和
+HTTPS 时间戳，并在签名后重新验证签名、时间戳和发布者，再按签名后的字节重写
+`SHA256SUMS.txt`。脚本默认是 `-Mode VerifyOnly`；只有受保护发布 job 明确传入
+`-Mode Sign -EnableSigning` 才会执行真实签名。
+
+工作流中的签名 job 只有在 tag 发布或主分支的受控附加发布、仓库变量
+`WINDOWS_SIGNING_ENABLED=true` 且 `windows-signing` 环境获准时才运行。该环境需要提供
+`WINDOWS_SIGNING_PFX_BASE64` 和 `WINDOWS_SIGNING_PFX_PASSWORD` secrets，以及需与签名证书完整主体
+完全一致的 `WINDOWS_SIGNING_PUBLISHER` variable；可选提供 `WINDOWS_SIGNING_TIMESTAMP_URL`。证书不写入仓库；
+PR job 不具备签名 job 的条件，也不会读取这些 secrets。未启用签名环境时，现有发布 job 仍上传
+未签名产物，并保留原有 SHA256 校验路径。
+
 要把产物补传到已存在的 Release（例如 `desktop-v4.1.8`），在手动触发时填写
 `publish_release_tag` 输入框即可。
 

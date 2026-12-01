@@ -111,6 +111,10 @@ jobs:
       - name: Compile Python sources
         run: python -m compileall -q desktop/backend/app
 
+      - name: Run release-signing gate regression (no certificate required)
+        shell: pwsh
+        run: ./desktop/sign-release-test.ps1
+
       - name: Run JavaScript regression
         shell: pwsh
         run: |
@@ -419,10 +423,103 @@ jobs:
           compression-level: 0
           retention-days: 3
 
+  sign:
+    name: Sign release installers
+    needs: build
+    # The protected environment and the repository variable are both required.
+    # This job is never eligible for pull requests because release_tag is empty
+    # for pull_request builds. The signing secrets are scoped to this job only.
+    if: >-
+      needs.build.outputs.release_tag != '' &&
+      vars.WINDOWS_SIGNING_ENABLED == 'true' &&
+      (github.ref_type == 'tag' ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+    runs-on: windows-latest
+    environment: windows-signing
+    permissions:
+      contents: read
+    env:
+      APP_VERSION: ${{ needs.build.outputs.version }}
+
+    steps:
+      - name: Checkout signing helper
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download unsigned release assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: desktop-${{ needs.build.outputs.version }}-release-assets
+          path: release-assets
+
+      - name: Materialize signing certificate in runner temp
+        shell: pwsh
+        env:
+          WINDOWS_SIGNING_PFX_BASE64: ${{ secrets.WINDOWS_SIGNING_PFX_BASE64 }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_SIGNING_PFX_BASE64)) {
+            throw "WINDOWS_SIGNING_PFX_BASE64 is not configured in the protected windows-signing environment"
+          }
+          $pfx = Join-Path $env:RUNNER_TEMP ("receiving-release-signing-" + [Guid]::NewGuid().ToString("N") + ".pfx")
+          [System.IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_SIGNING_PFX_BASE64))
+          "WINDOWS_SIGNING_PFX_PATH=$pfx" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Sign, verify installers, and regenerate final SHA256 manifest
+        shell: pwsh
+        env:
+          WINDOWS_SIGNING_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGNING_PFX_PASSWORD }}
+          WINDOWS_SIGNING_TIMESTAMP_URL: ${{ vars.WINDOWS_SIGNING_TIMESTAMP_URL }}
+          WINDOWS_SIGNING_PUBLISHER: ${{ vars.WINDOWS_SIGNING_PUBLISHER }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $timestamp = $env:WINDOWS_SIGNING_TIMESTAMP_URL
+          if (-not $timestamp) { $timestamp = "https://timestamp.digicert.com" }
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_SIGNING_PUBLISHER)) {
+            throw "WINDOWS_SIGNING_PUBLISHER must be configured in the protected windows-signing environment"
+          }
+          $signParams = @{
+            ReleaseRoot = "release-assets"
+            Version = $env:APP_VERSION
+            Mode = "Sign"
+            EnableSigning = $true
+            CertificatePath = $env:WINDOWS_SIGNING_PFX_PATH
+            CertificatePasswordEnv = "WINDOWS_SIGNING_PFX_PASSWORD"
+            TimestampUrl = $timestamp
+            ExpectedPublisher = $env:WINDOWS_SIGNING_PUBLISHER
+          }
+          & ./desktop/sign-release.ps1 @signParams
+
+      - name: Remove signing certificate from runner temp
+        if: always()
+        shell: pwsh
+        run: |
+          $pfx = $env:WINDOWS_SIGNING_PFX_PATH
+          if ($pfx -and (Test-Path -LiteralPath $pfx -PathType Leaf)) { Remove-Item -LiteralPath $pfx -Force }
+
+      - name: Upload signed release assets
+        if: success()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-${{ needs.build.outputs.version }}-signed-release-assets
+          path: |
+            release-assets/jst-batch-inbound-desktop-${{ needs.build.outputs.version }}-win-x64.zip
+            release-assets/SHA256SUMS.txt
+            release-assets/installer/ReceivingAssistant-${{ needs.build.outputs.version }}-Offline-Setup.exe
+            release-assets/deps-installer/ReceivingAssistant-Deps-${{ needs.build.outputs.version }}-Setup.exe
+            release-assets/upgrade-installer/ReceivingAssistant-${{ needs.build.outputs.version }}-Upgrade-Setup.exe
+            release-assets/runtime-requirements.json
+            release-assets/release-signing-report.json
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+
   release:
     name: Publish release assets
-    needs: build
-    if: needs.build.outputs.release_tag != ''
+    needs: [build, sign]
+    if: >-
+      always() &&
+      needs.build.outputs.release_tag != '' &&
+      (needs.sign.result == 'success' || needs.sign.result == 'skipped')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -457,6 +554,21 @@ jobs:
           name: desktop-${{ needs.build.outputs.version }}-release-assets
           path: release-assets
 
+      - name: Download signed release assets when protected signing is enabled
+        if: needs.sign.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: desktop-${{ needs.build.outputs.version }}-signed-release-assets
+          path: release-assets-signed
+
+      - name: Select signed release assets
+        if: needs.sign.result == 'success'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf release-assets
+          mv release-assets-signed release-assets
+
       - name: List release assets
         shell: bash
         run: |
@@ -468,8 +580,29 @@ jobs:
           test -f "release-assets/deps-installer/ReceivingAssistant-Deps-$APP_VERSION-Setup.exe"
           test -f "release-assets/upgrade-installer/ReceivingAssistant-$APP_VERSION-Upgrade-Setup.exe"
           test -f "release-assets/runtime-requirements.json"
-          # SHA256SUMS.txt is written on the Windows runner with CRLF line endings.
-          tr -d '\r' < release-assets/SHA256SUMS.txt | grep -qx "[0-9a-f]\{64\}  ReceivingAssistant-$APP_VERSION-Upgrade-Setup.exe"
+          if [[ "${{ needs.sign.result }}" == "success" ]]; then
+            test -f "release-assets/release-signing-report.json"
+            grep -q '"mode": "signed"' release-assets/release-signing-report.json
+            echo "Protected release signing completed; using signed installers."
+          else
+            echo "Protected release signing is disabled; using the existing unsigned release path."
+          fi
+          # Recheck the transferred release files against the final manifest, including signed installer bytes.
+          sums=$(tr -d '\r' < release-assets/SHA256SUMS.txt)
+          verify_sha256_entry() {
+            local name="$1" path="$2" expected actual
+            expected=$(printf '%s\n' "$sums" | awk -v name="$name" '$2 == name { count++; hash=$1 } END { if (count != 1) exit 1; print hash }') || {
+              echo "Expected exactly one SHA256 entry for $name" >&2
+              return 1
+            }
+            [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || { echo "Invalid SHA256 entry for $name" >&2; return 1; }
+            actual=$(sha256sum "$path" | awk '{print $1}')
+            [[ "$actual" == "$expected" ]] || { echo "Final SHA256 mismatch for $name" >&2; return 1; }
+          }
+          verify_sha256_entry "jst-batch-inbound-desktop-$APP_VERSION-win-x64.zip" "release-assets/jst-batch-inbound-desktop-$APP_VERSION-win-x64.zip"
+          verify_sha256_entry "ReceivingAssistant-$APP_VERSION-Offline-Setup.exe" "release-assets/installer/ReceivingAssistant-$APP_VERSION-Offline-Setup.exe"
+          verify_sha256_entry "ReceivingAssistant-Deps-$APP_VERSION-Setup.exe" "release-assets/deps-installer/ReceivingAssistant-Deps-$APP_VERSION-Setup.exe"
+          verify_sha256_entry "ReceivingAssistant-$APP_VERSION-Upgrade-Setup.exe" "release-assets/upgrade-installer/ReceivingAssistant-$APP_VERSION-Upgrade-Setup.exe"
 
       - name: Publish tagged release
         if: needs.build.outputs.release_mode == 'publish'
