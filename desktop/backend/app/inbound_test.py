@@ -35,6 +35,9 @@ class FakeJst:
         self.list_error = False
         self.ignore_remark = False
         self.remote_heads = []
+        self.warehouse_heads = {}
+        self.list_response = None
+        self.list_page_overrides = {}
 
     def item_search(self, field, value, owner="", limit=200, timeout=6, auth=""):
         assert field == "sku_id", "Product validation must not resolve barcodes"
@@ -56,9 +59,22 @@ class FakeJst:
                 wh = next((f['v'] for f in json.loads(args[1]) if f['k'] == 'wh_id'), '')
                 if self.list_error:
                     raise TimeoutError('模拟入库单列表超时')
-                if wh or args[0] != '1':
-                    return {'datas': []}
-                return {'datas': [dict(d['head']) for d in self.docs.values() if d['head']['o_id'] == f0['v']] + [dict(h) for h in self.remote_heads]}
+                page = int(args[0])
+                if self.list_response is not None:
+                    return self.list_response
+                if page in self.list_page_overrides:
+                    response = self.list_page_overrides[page]
+                    if isinstance(response, Exception):
+                        raise response
+                    if isinstance(response, dict):
+                        return response
+                    return {'datas': response, 'dp': {'IsLast': False}}
+                source = (self.warehouse_heads.get(wh, []) if wh else
+                          [dict(d['head']) for d in self.docs.values() if d['head']['o_id'] == f0['v']] +
+                          [dict(h) for h in self.remote_heads])
+                start = (page - 1) * 25
+                rows = source[start:start + 25]
+                return {'datas': rows, 'dp': {'IsLast': start + len(rows) >= len(source)}}
             io_id = str(f0['v'])
             d = self.docs.get(io_id)
             return {'datas': [dict(d['head'])] if d else []}
@@ -554,12 +570,196 @@ class SplitDeliveryTests(InboundTests):
         self.add(self.b1, 'A', 2)
         self.assertEqual(self.generate()['status'], 'complete')
 
-    def test_remote_check_failure_is_a_note(self):
+    def test_remote_check_failure_blocks_create_and_can_retry(self):
         self.jst.list_error = True
         self.add(self.b1, 'A', 2)
-        job = self.generate()
-        self.assertEqual(job['status'], 'complete')
-        self.assertTrue(any('未能到聚水潭核对' in n for n in job['notes']), job)
+        with self.assertRaisesRegex(InboundError, '跨电脑查重不可用.*重新核对后重试'):
+            self.generate()
+        self.assertEqual(self.jst.creates, 0)
+        self.assertEqual(self.st.inbound_jobs(self.sid), [])
+        self.jst.list_error = False
+        self.assertEqual(self.generate()['status'], 'complete')
+
+    def test_remote_check_reads_ninth_page_before_blocking_duplicate(self):
+        self.jst.remote_heads = [
+            {'io_id': str(7000 + i), 'o_id': '123', 'status': '作废', 'remark': ''}
+            for i in range(200)
+        ] + [{'io_id': '7200', 'o_id': '123', 'status': '待入库',
+              'remark': '物流单号: SF001（收货小助手 #9）'}]
+        self.add(self.b1, 'A', 2)
+        with self.assertRaisesRegex(InboundError, 'E-INB-2010.*7200'):
+            self.generate()
+        self.assertEqual(self.jst.creates, 0)
+        pages = [int(c[2][0]) for c in self.jst.calls if c[1] == 'LoadDataToJSON' and
+                 json.loads(c[2][1])[0]['k'] == 'o_id']
+        self.assertIn(9, pages)
+
+    def test_draft_qty_reads_ninth_page_and_sums_pending_draft(self):
+        self.jst.docs = {
+            str(7300 + i): {
+                'head': {'io_id': str(7300 + i), 'o_id': '123', 'status': '作废', 'remark': ''},
+                'rows': [],
+            }
+            for i in range(200)
+        }
+        self.jst.docs['7500'] = {
+            'head': {'io_id': '7500', 'o_id': '123', 'status': '待入库', 'remark': ''},
+            'rows': [{'ioi_id': '1', 'sku_id': 'A', 'qty': '4'}],
+        }
+        api = self.svc.context({'owner_co_id': 'OWNER', 'auth_co_id': 'WAREHOUSE'})
+        self.assertEqual(api.draft_qty('123'), {'A': Decimal(4)})
+        pages = [int(c[2][0]) for c in self.jst.calls if c[1] == 'LoadDataToJSON' and
+                 json.loads(c[2][1])[0]['k'] == 'o_id']
+        self.assertIn(9, pages)
+
+    def test_remote_list_rejects_structure_duplicate_page_and_limit(self):
+        self.jst.remote_heads = [
+            {'io_id': str(7600 + i), 'o_id': '123', 'status': '作废', 'remark': ''}
+            for i in range(25)
+        ]
+        api = self.svc.context({'owner_co_id': 'OWNER', 'auth_co_id': 'WAREHOUSE'})
+        self.jst.list_response = {'datas': {}}
+        with self.assertRaisesRegex(InboundError, '响应结构异常.*核对不完整'):
+            api.po_inbounds('123')
+
+        self.jst.list_response = None
+        self.jst.list_page_overrides[1] = [dict(r) for r in self.jst.remote_heads]
+        self.jst.list_page_overrides[2] = [dict(r) for r in self.jst.remote_heads]
+        with self.assertRaisesRegex(InboundError, '重复页.*核对不完整'):
+            api.po_inbounds('123')
+
+        self.jst.list_page_overrides = {}
+        self.jst.remote_heads.append({'io_id': '7700', 'o_id': '123', 'status': '作废', 'remark': ''})
+        with self.assertRaisesRegex(InboundError, '超过安全分页保护上限.*核对不完整'):
+            api.po_inbounds('123', max_pages=1)
+
+    def test_draft_qty_failure_is_marked_incomplete(self):
+        self.jst.list_response = {'datas': 'bad'}
+        api = self.svc.context({'owner_co_id': 'OWNER', 'auth_co_id': 'WAREHOUSE'})
+        with self.assertRaisesRegex(InboundError, '待入库草稿汇总不完整'):
+            api.draft_qty('123')
+
+    def test_remote_list_rejects_malformed_rows_and_pagination(self):
+        api = self.svc.context({'owner_co_id': 'OWNER', 'auth_co_id': 'WAREHOUSE'})
+        head = {'io_id': '7800', 'o_id': '123', 'status': '待入库', 'remark': ''}
+        responses = [
+            [], {}, {'datas': None}, {'datas': 'bad'},
+            {'datas': [None]}, {'datas': [{}]}, {'datas': [head, head]},
+            {'datas': [dict(head, io_id=str(i)) for i in range(26)]},
+            {'datas': [], 'dp': []}, {'datas': [], 'dp': {'IsLast': 'false'}},
+            {'datas': [], 'dp': {'IsLast': False}},
+        ]
+        for response in responses:
+            with self.subTest(response=response):
+                self.jst.list_response = response
+                with self.assertRaisesRegex(InboundError, '核对不完整'):
+                    api.po_inbounds('123')
+
+    def test_short_page_with_more_results_checks_next_page(self):
+        head = {'io_id': '7800', 'o_id': '123', 'status': '待入库', 'remark': ''}
+        self.jst.list_page_overrides = {
+            1: {'datas': [head], 'dp': {'IsLast': False}},
+            2: {'datas': [dict(head, io_id='7801')], 'dp': {'IsLast': True}},
+        }
+        api = self.svc.context({'owner_co_id': 'OWNER', 'auth_co_id': 'WAREHOUSE'})
+        self.assertEqual([row['io_id'] for row in api.po_inbounds('123')], ['7800', '7801'])
+
+    def test_remote_list_without_end_flag_reads_full_page_then_empty_page(self):
+        self.jst.list_page_overrides = {
+            1: {'datas': [
+                {'io_id': str(7800 + i), 'o_id': '123', 'status': '作废', 'remark': ''}
+                for i in range(25)
+            ]},
+            2: {'datas': []},
+        }
+        api = self.svc.context({'owner_co_id': 'OWNER', 'auth_co_id': 'WAREHOUSE'})
+        self.assertEqual(len(api.po_inbounds('123', max_pages=2)), 25)
+
+    def test_remote_list_explicit_last_full_page_at_limit_is_complete(self):
+        self.jst.remote_heads = [
+            {'io_id': str(7800 + i), 'o_id': '123', 'status': '作废', 'remark': ''}
+            for i in range(25)
+        ]
+        api = self.svc.context({'owner_co_id': 'OWNER', 'auth_co_id': 'WAREHOUSE'})
+        self.assertEqual(len(api.po_inbounds('123', max_pages=1)), 25)
+
+    def test_remote_check_mid_page_failure_leaves_no_job_and_can_retry(self):
+        self.jst.remote_heads = [
+            {'io_id': str(7800 + i), 'o_id': '123', 'status': '作废', 'remark': ''}
+            for i in range(26)
+        ]
+        self.jst.list_page_overrides[2] = TimeoutError('模拟第二页超时')
+        self.add(self.b1, 'A', 2)
+        with self.assertRaisesRegex(InboundError, '跨电脑查重不可用.*第 2 页.*核对不完整'):
+            self.generate()
+        api = self.svc.context({'owner_co_id': 'OWNER', 'auth_co_id': 'WAREHOUSE'})
+        with self.assertRaisesRegex(InboundError, '待入库草稿汇总不完整.*第 2 页'):
+            api.draft_qty('123')
+        self.assertEqual(self.jst.creates, 0)
+        self.assertEqual(self.st.inbound_jobs(self.sid), [])
+        self.jst.list_page_overrides.clear()
+        self.assertEqual(self.generate()['status'], 'complete')
+
+    def test_remote_check_duplicate_page_and_limit_block_create(self):
+        self.jst.remote_heads = [
+            {'io_id': str(7800 + i), 'o_id': '123', 'status': '作废', 'remark': ''}
+            for i in range(26)
+        ]
+        self.add(self.b1, 'A', 2)
+        self.jst.list_page_overrides = {
+            1: self.jst.remote_heads[:25],
+            2: self.jst.remote_heads[:25],
+        }
+        with self.assertRaisesRegex(InboundError, '已阻止创建.*重复页'):
+            self.generate()
+        self.jst.list_page_overrides.clear()
+        with patch.object(PurchaseInAPI, 'INBOUND_MAX_PAGES', 1):
+            with self.assertRaisesRegex(InboundError, '已阻止创建.*保护上限'):
+                self.generate()
+            api = self.svc.context({'owner_co_id': 'OWNER', 'auth_co_id': 'WAREHOUSE'})
+            with self.assertRaisesRegex(InboundError, '待入库草稿汇总不完整.*保护上限'):
+                api.draft_qty('123')
+        self.assertEqual(self.jst.creates, 0)
+        self.assertEqual(self.st.inbound_jobs(self.sid), [])
+
+    def test_remote_query_scans_warehouses_and_deduplicates_same_io(self):
+        head = {'io_id': '7900', 'o_id': '123', 'status': '待入库',
+                'remark': '物流单号: sf001（收货小助手 #9）'}
+        self.jst.docs['7900'] = {
+            'head': head, 'rows': [{'ioi_id': '1', 'sku_id': 'A', 'qty': '4'}],
+        }
+        self.jst.warehouse_heads = {'1': [dict(head)], '3': [dict(head)]}
+        secondary = dict(head, io_id='7901', remark='物流单号: SF002（收货小助手 #9）')
+        self.jst.warehouse_heads['4'] = [secondary]
+        api = self.svc.context({'owner_co_id': 'OWNER', 'auth_co_id': 'WAREHOUSE'})
+        self.assertEqual([r['io_id'] for r in api.po_inbounds('123')], ['7900', '7901'])
+        self.assertEqual(api.tracking_conflicts('123', ['sf001', 'sf002'], exclude=['7900']),
+                         [('SF002', '7901', '待入库')])
+        self.jst.docs['7901'] = {
+            'head': secondary, 'rows': [{'ioi_id': '2', 'sku_id': 'A', 'qty': '3'}],
+        }
+        self.assertEqual(api.draft_qty('123'), {'A': Decimal(7)})
+        self.add(self.b1, 'A', 2)
+        with self.assertRaisesRegex(InboundError, 'E-INB-2010.*7900'):
+            self.generate()
+        self.assertEqual(self.jst.creates, 0)
+
+    def test_draft_detail_failure_does_not_return_partial_total(self):
+        self.jst.remote_heads = [
+            {'io_id': io, 'o_id': '123', 'status': '待入库', 'remark': ''}
+            for io in ('7900', '7901')
+        ]
+        api = self.svc.context({'owner_co_id': 'OWNER', 'auth_co_id': 'WAREHOUSE'})
+        with patch.object(api, 'details', side_effect=[
+                [{'sku_id': 'A', 'qty': '4'}], TimeoutError('模拟草稿明细超时')]):
+            with self.assertRaisesRegex(InboundError, '待入库草稿汇总不完整.*草稿明细超时'):
+                api.draft_qty('123')
+
+    def test_warehouse_query_failure_is_marked_incomplete(self):
+        api = self.svc.context({'owner_co_id': 'OWNER', 'auth_co_id': 'WAREHOUSE'})
+        with patch.object(api, 'warehouses', side_effect=TimeoutError('模拟仓库查询超时')):
+            with self.assertRaisesRegex(InboundError, '附属仓查询失败.*核对不完整'):
+                api.po_inbounds('123')
 
     def test_draft_qty_sums_wait_confirm_only(self):
         self.add(self.b1, 'A', 2)

@@ -17,7 +17,7 @@ from pathlib import Path
 from store import validate_qty
 
 ASSETS = {"/", "/pda.html", "/pda.js", "/errcode.js", "/style.css", "/pda.css", "/inventory.js", "/inbound.js", "/operations.js", "/ux.js", "/receipt-editor.js", "/receiving-round.js", "/barcode-learn.js", "/barcode-learn.css", "/ui-tokens.css"}
-GETS = {"/api/inventory/partners", "/api/inventory/config", "/api/inventory/lookup", "/api/inventory/history", "/api/inbound/options", "/api/inbound/preview", "/api/session/detail", "/api/operations", "/api/learned/search"}
+GETS = {"/api/inventory/partners", "/api/inventory/config", "/api/inventory/lookup", "/api/inventory/history", "/api/inbound/options", "/api/inbound/preview", "/api/session/detail", "/api/operations", "/api/operations/detail", "/api/learned/search"}
 POSTS = {"/api/line/edit", "/api/inventory/preview", "/api/inventory/submit", "/api/inventory/verify", "/api/inbound/create", "/api/inbound/resume", "/api/tracking/scan", "/api/item/scan", "/api/item/choose", "/api/operations/note", "/api/learned/learn"}
 RECEIPT = {"/api/tracking/scan", "/api/item/scan", "/api/item/choose"}
 PAIR_BODY_MAX = 1024          # unauthenticated pairing body cap
@@ -390,7 +390,8 @@ def make_handler(host, base):
                         return self._ok(rows=rows,scope_warning=warning) if warning else self._ok(rows=rows)
                     if u.path=="/api/pda/request":
                         r=app.OPERATIONS.request(q.get("id",""))
-                        return self._ok(status=r["status"],response=json.loads(r["response"]) if r.get("response") else None)
+                        return self._ok(status=r["status"],response=json.loads(r["response"]) if r.get("response") else None,
+                                        resolution=r.get("resolution"))
                     if u.path not in GETS: return self._fail("PDA不能使用此接口",code=403,error_code="E-PDA-1000")
                     if u.path.startswith(("/api/inbound/","/api/learned/")) or u.path=="/api/session/detail": self.check_receipt(q)
                     return super().do_GET()
@@ -427,9 +428,11 @@ def make_handler(host, base):
                         b.pop("check_unplanned", None); b.pop("confirm_unplanned", None)
                     if path in RECEIPT and not (path=="/api/item/scan" and b.get("qty")==0):
                         rid=self.headers.get("X-Request-ID","")
-                        old=app.OPERATIONS.reserve(rid,path,b,self._actor())
+                        old=app.OPERATIONS.reserve(rid,path,b,self._actor(),self._op_device())
                         if old:
                             if old["status"]=="done": return self._json(json.loads(old["response"]))
+                            if old["status"]=="closed":
+                                return self._fail("此请求已人工对账结案，原请求禁止再次执行；请查询原请求结论",error_code="E-REQ-1409")
                             return self._fail("此请求结果待核实，禁止重复计数；请查看本地实收记录",error_code="E-REQ-1409")
                         self.receipt_request=rid
                     fn=getattr(self,"_post_"+path.strip("/").replace("/","_"))

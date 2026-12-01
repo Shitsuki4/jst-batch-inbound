@@ -1,8 +1,14 @@
 # -*- coding: utf-8 -*-
 """操作记录（operation_log.db）离线回归：全程 FakeJst / StockFake，不接触真实聚水潭。"""
+import concurrent.futures
+import csv
+import io
 import os
 import sqlite3
+import threading
 import unittest
+import urllib.request
+from unittest.mock import patch
 
 from oplog import OpLog
 from pda_test import Fixture as PdaFixture
@@ -146,6 +152,80 @@ class OpLogTests(unittest.TestCase):
         self.assertEqual(ops['inbound_result']['result'], 'fail')
         self.assertEqual(ops['inbound_result']['source'], 'receipt')
         self.assertEqual(ops['inbound_result']['sid'], f.sid)
+
+    def test_csv_export_includes_all_5001_matching_rows(self):
+        f = self.f
+        rows = [{'module': 'settings', 'op': 'note',
+                 'summary': ('=audit-export-%05d' if i == 0 else 'audit-export-%05d') % i}
+                for i in range(5001)]
+        self.assertEqual(f.oplog.write(rows), 5001)
+
+        req = urllib.request.Request(f.base + '/api/oplog/export?q=audit-export')
+        with urllib.request.urlopen(req, timeout=30) as res:
+            body = res.read()
+            self.assertEqual(res.headers.get('X-OpLog-Matched'), '5001')
+            self.assertEqual(res.headers.get('X-OpLog-Exported'), '5001')
+            self.assertIn('attachment', res.headers.get('Content-Disposition', ''))
+        records = list(csv.reader(io.StringIO(body.decode('utf-8-sig'))))
+        self.assertEqual(len(records), 5002)
+        self.assertEqual(records[0][-1], '记录ID')
+        ids = [r[-1] for r in records[1:]]
+        self.assertEqual(len(set(ids)), 5001)
+        self.assertEqual(records[1][-2], 'audit-export-05000')
+        self.assertEqual(records[-1][-2], "'=audit-export-00000")
+
+    def test_csv_export_snapshot_excludes_concurrent_append(self):
+        f = self.f
+        initial = [{'module': 'settings', 'op': 'note', 'summary': 'stable-export-%04d' % i}
+                   for i in range(120)]
+        self.assertEqual(f.oplog.write(initial), len(initial))
+        started, release = threading.Event(), threading.Event()
+        original = f.oplog._present
+
+        class ObservedLock:
+            def __init__(self, lock):
+                self.lock = lock
+                self.contended = threading.Event()
+
+            def __enter__(self):
+                if not self.lock.acquire(blocking=False):
+                    self.contended.set()
+                    self.lock.acquire()
+                return self
+
+            def __exit__(self, *_):
+                self.lock.release()
+
+        observed_lock = ObservedLock(f.oplog.lock)
+
+        def present(row):
+            if not started.is_set():
+                started.set()
+                self.assertTrue(release.wait(10))
+            return original(row)
+
+        with patch.object(f.oplog, '_present', side_effect=present), \
+                patch.object(f.oplog, 'lock', observed_lock):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                export_future = pool.submit(f.oplog.export_csv_file, {'q': 'stable-export'})
+                self.assertTrue(started.wait(5))
+                append_future = pool.submit(f.oplog.write, [{'module': 'settings', 'op': 'note',
+                                                             'summary': 'stable-export-new'}])
+                self.assertTrue(observed_lock.contended.wait(5))
+                self.assertFalse(append_future.done())
+                release.set()
+                result = export_future.result(15)
+                self.assertEqual(append_future.result(15), 1)
+        try:
+            with open(result['path'], 'rb') as source:
+                records = list(csv.reader(io.StringIO(source.read().decode('utf-8-sig'))))
+        finally:
+            os.unlink(result['path'])
+        self.assertEqual(result['total'], len(initial))
+        self.assertEqual(result['exported'], len(initial))
+        self.assertEqual(len(records) - 1, len(initial))
+        self.assertNotIn('stable-export-new', [r[-2] for r in records[1:]])
+        self.assertEqual(f.oplog.query({'q': 'stable-export-new'})['total'], 1)
 
 
 if __name__ == '__main__':

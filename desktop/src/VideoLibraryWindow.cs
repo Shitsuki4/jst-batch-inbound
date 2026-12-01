@@ -596,6 +596,17 @@ public sealed class LibraryPlayer : Grid {
   var root = host.Store.Root; var file = ArchiveLayout.Checked(root, target.File);
   item = target; Opened = false; LastError = ""; Position = 0; Duration = target.DurationSeconds; LastSeek = null; LastSeeked = null; Paused = true;
   title.Text = $"{target.Tracking} · {target.At.LocalDateTime:yyyy-MM-dd HH:mm:ss}"; title.ToolTip = file;
+  var gaps=target.Segment.CaptureGaps.Where(g=>double.IsFinite(g.StartSeconds)&&double.IsFinite(g.EndSeconds)&&g.StartSeconds>=0&&g.EndSeconds>g.StartSeconds).ToArray();
+  var missing=new List<string>();
+  if(target.Segment.GapBeforeSeconds>.1)missing.Add($"本段开始前缺失 {target.Segment.GapBeforeSeconds:0.###} 秒");
+  missing.AddRange(gaps.Select(g=>$"缺失 {g.StartSeconds:0.###}–{g.EndSeconds:0.###} 秒"));
+  Seek.ToolTip=missing.Count==0?"录像时间轴":string.Join("\n",missing);
+  var marks=new System.Windows.Media.LinearGradientBrush { StartPoint=new Point(0,.5),EndPoint=new Point(1,.5) };
+  var normal=System.Windows.Media.Color.FromRgb(130,145,160);var absent=System.Windows.Media.Colors.OrangeRed;
+  marks.GradientStops.Add(new(normal,0));
+  foreach(var gap in gaps){var a=Math.Clamp(gap.StartSeconds/Math.Max(.001,Duration),0,1);var b=Math.Clamp(gap.EndSeconds/Math.Max(.001,Duration),a,1);marks.GradientStops.Add(new(normal,a));marks.GradientStops.Add(new(absent,a));marks.GradientStops.Add(new(absent,b));marks.GradientStops.Add(new(normal,b));}
+  marks.GradientStops.Add(new(normal,1));Seek.Background=marks;
+  if(missing.Count>0)title.Text+=" · 存在采集缺失";
   Source = VideoUrl(root, file); UpdateTime(); _ = LoadCuesAsync(target);
   if (!File.Exists(file)) { Source = null; Fail("录像文件不存在：" + file); return; }
   await Open(root, () => item?.Id == target.Id);

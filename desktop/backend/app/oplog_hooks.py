@@ -308,6 +308,15 @@ def build(app, path, body, resp, ctx):
         return []
     recs = []
 
+    if path == '/api/inbound/reconcile/close':
+        job = resp.get('job') or {}
+        closure = job.get('closure') or {}
+        return [{'module': 'inbound', 'op': 'inbound_reconcile', 'source': body.get('source'),
+                 'sid': _int(body.get('sid')), 'result': 'ok' if ok else 'fail',
+                 'summary': '人工核查ERP无原单并结案（未创建、未重发）' if ok else '人工结案失败：' + str(resp.get('msg') or ''),
+                 'detail': {'job_id': _int(body.get('job_id')), 'status': job.get('status'),
+                            'closure': closure}}]
+
     # ---- 入库结果（成功 / 失败都记）
     if ctx.get("inbound"):
         inf = ctx["inbound"]

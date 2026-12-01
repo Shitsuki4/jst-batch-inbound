@@ -1,7 +1,7 @@
 // 备份恢复：放在「安全备份」卡片内部。预览 → 输入「恢复」确认 → 恢复前自动备份 → 重启后生效，失败自动回滚。
 (function(){'use strict';
  var root=document.getElementById('backup-restore');if(!root)return;
- var busy=false,selected=null,lastBlockers=[];
+ var busy=false,selected=null,lastBlockers=[],lastPreviewErrors=[];
  function $(id){return document.getElementById(id);}
  function esc(v){return String(v==null?'':v).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
  function native(){return !!(window.NativeDesk&&NativeDesk.available);}
@@ -12,7 +12,7 @@
  async function run(fn){if(busy)return;busy=true;paint();try{await fn();}catch(e){msg(e.message,true);}finally{busy=false;paint();}}
  function paint(){var c=$('restore-confirm'),go=$('restore-go');
   $('restore-selected').textContent=selected?('已选择：'+selected.label):'尚未选择备份';
-  go.disabled=busy||!selected||!selected.previewed||c.value.trim()!=='恢复'||lastBlockers.length>0;
+  go.disabled=busy||!selected||!selected.previewed||c.value.trim()!=='恢复'||lastBlockers.length>0||lastPreviewErrors.length>0;
   root.querySelectorAll('button[data-restore-preview],#restore-file,#restore-zip,#restore-refresh,#restore-cancel').forEach(function(b){b.disabled=busy;});
  }
  root.innerHTML='<div class="card-hd" style="margin-top:14px">备份恢复</div>'+
@@ -28,7 +28,7 @@
  function blockers(list){lastBlockers=list||[];var b=$('restore-blockers');b.hidden=!lastBlockers.length;b.textContent=lastBlockers.length?'当前不能恢复：'+lastBlockers.join('；'):'';}
  function pending(on){var p=$('restore-pending');p.hidden=!on;p.innerHTML=on?'已有一份恢复等待重启生效。'+(native()?'':'请关闭后重新打开收货小助手完成恢复。')+' <button class="btn btn-ghost" id="restore-cancel" type="button">取消待恢复</button>':'';}
  async function load(){var j=await api('restore/list');pending(j.pending);blockers(j.blockers);
-  $('restore-list').innerHTML=j.backups.length?'<table><thead><tr><th>时间</th><th>类型</th><th>版本</th><th>大小</th><th>完整性</th><th></th></tr></thead><tbody>'+j.backups.map(function(b){var id=b.directory.split(/[\\/]/).pop();return '<tr><td>'+esc(b.time)+'</td><td>'+esc(b.reason_label)+'</td><td>'+esc(b.version)+'</td><td>'+size(b.size)+'</td><td>'+(b.complete?'完整':'<span style="color:var(--danger)">未完成</span>')+'</td><td><button class="btn btn-ghost" type="button" data-restore-preview="'+esc(id)+'" data-label="'+esc(b.time+' · '+b.reason_label)+'"'+(b.complete?'':' disabled')+'>预览</button></td></tr>';}).join('')+'</tbody></table>':'<p class="empty">暂无备份。</p>';
+  $('restore-list').innerHTML=j.backups.length?'<table><thead><tr><th>时间</th><th>类型</th><th>版本</th><th>大小</th><th>完整性</th><th></th></tr></thead><tbody>'+j.backups.map(function(b){var id=b.id||b.directory.split(/[\\/]/).pop();return '<tr><td>'+esc(b.time)+'</td><td>'+esc(b.reason_label)+'</td><td>'+esc(b.version)+'</td><td>'+size(b.size)+'</td><td>'+(b.complete?'完整':'<span style="color:var(--danger)">未完成</span>')+'</td><td><button class="btn btn-ghost" type="button" data-restore-preview="'+esc(id)+'" data-label="'+esc(b.time+' · '+b.reason_label)+'"'+(b.complete?'':' disabled')+'>预览</button></td></tr>';}).join('')+'</tbody></table>':'<p class="empty">暂无备份。</p>';
  }
  // 三种收货方式（有采购单 / 无采购单 / 联合收货）各自的入库记录分别列出，写明是哪种收货方式的单。
  function inboundWarning(p){var groups=p.missing_inbound,h='';
@@ -44,12 +44,13 @@
    Object.keys(names).sort().forEach(function(t){var b=d.backup&&d.backup[t],c=d.current&&d.current[t];if(!b&&!c)return;rows.push('<tr><td>'+esc(n)+' / '+esc(t)+'</td><td>'+(b==null?'—':b)+'</td><td>'+(c==null?'—':c)+'</td><td>'+(b!=null&&c!=null&&b<c?'<span style="color:var(--danger)">少 '+(c-b)+'</span>':'')+'</td></tr>');});});
   return rows.length?'<div class="table-wrap"><table><thead><tr><th>数据表</th><th>备份行数</th><th>当前行数</th><th>差异</th></tr></thead><tbody>'+rows.join('')+'</tbody></table></div>':'';}
  async function preview(sel){selected=null;$('restore-preview').innerHTML='';$('restore-confirm').value='';msg('正在校验并预览…');
-  var j=await api('restore/preview?'+param(sel));blockers(j.blockers);var h='';
+  lastPreviewErrors=[];var j=await api('restore/preview?'+param(sel));blockers(j.blockers);var h='';
   if(!j.verify.ok){$('restore-preview').innerHTML='<p class="inbound-warning">备份校验未通过，不能恢复：'+esc(j.verify.errors.join('；'))+'</p>';msg('');return;}
-  if(j.preview){h+=inboundWarning(j.preview);
+  if(j.preview){lastPreviewErrors=j.preview.inbound_check_errors||[];h+=inboundWarning(j.preview);
    h+=countsTable(j.preview.dbs);}
-  else h+='<p class="hint">压缩包会在恢复时完整校验；暂不显示行数对比。</p>';
-  $('restore-preview').innerHTML=h;sel.previewed=true;selected=sel;msg('请核对上方内容；确认无误后输入「恢复」并点击恢复。');
+  else if(j.verify.ok) h+='<p class="hint">备份已通过校验，但没有可预览的数据表。</p>';
+  $('restore-preview').innerHTML=h;sel.previewed=true;selected=sel;
+  msg(lastPreviewErrors.length?'入库记录未能完整核对，已禁用恢复；请先排除读取问题。':'请核对上方内容；确认无误后输入「恢复」并点击恢复。',lastPreviewErrors.length>0);
  }
  async function choose(kind){if(!native()){msg('从文件恢复仅在桌面安装版中可用。',true);return;}var r=await NativeDesk.call('chooseBackup',{kind:kind});if(!r||!r.path)return;await preview({path:r.path,label:r.path});}
  async function restore(){var sel=selected;if(!sel)return;var confirmText=$('restore-confirm').value.trim();if(confirmText!=='恢复')throw Error('请输入「恢复」两字确认');

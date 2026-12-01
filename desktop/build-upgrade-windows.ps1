@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "4.1.12",
+    [string]$Version = "",
     [string]$PortableRoot = "",
     [string]$ReferenceRuntime = "",
     [string]$InstallerName = "",
@@ -18,9 +18,9 @@ param(
 $ErrorActionPreference = "Stop"
 
 $desktopRoot = (Resolve-Path -LiteralPath $PSScriptRoot).Path
+$Version = & (Join-Path $desktopRoot "release-version.ps1") -Version $Version
 $distRoot = Join-Path $desktopRoot "dist"
 $installerSource = Join-Path $desktopRoot "installer\offline_setup.iss"
-$docsRoot = Join-Path $desktopRoot "installer\docs"
 $payloadRoot = Join-Path $distRoot "upgrade-payload"
 $installerDir = Join-Path $distRoot "upgrade-installer"
 $requirementsPath = Join-Path $distRoot "runtime-requirements.json"
@@ -49,6 +49,7 @@ if (-not (Test-Path -LiteralPath $PortableRoot -PathType Container)) {
     throw "Portable package not found: $PortableRoot. Run desktop/build-windows.ps1 first."
 }
 $portableRoot = (Resolve-Path -LiteralPath $PortableRoot).Path
+& (Join-Path $desktopRoot "package-docs.ps1") -OutputRoot $portableRoot -PackageKind Portable -Version $Version -VerifyOnly
 foreach ($required in @(
         "Receiving.Native.exe",
         "Receiving.Native.dll",
@@ -102,7 +103,7 @@ Write-Host "== Assemble upgrade payload (portable + installed-mode marker + docs
 Copy-Item -Path (Join-Path $portableRoot "*") -Destination $payloadRoot -Recurse -Force
 Set-Content -LiteralPath (Join-Path $payloadRoot "installed-mode.txt") `
     -Value "User data: %LOCALAPPDATA%/ReceivingAssistant/v3" -Encoding UTF8
-Copy-Item -Path (Join-Path $docsRoot "*") -Destination $payloadRoot -Recurse -Force
+& (Join-Path $desktopRoot "package-docs.ps1") -OutputRoot $payloadRoot -PackageKind Upgrade -Version $Version
 
 if (Test-Path -LiteralPath (Join-Path $payloadRoot "runtime")) {
     throw "Upgrade payload must not contain runtime\ (it would replace the installed runtime)"

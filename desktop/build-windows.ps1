@@ -1,7 +1,7 @@
 param(
     [string]$Configuration = "Release",
     [string]$Runtime = "win-x64",
-    [string]$Version = "4.1.12",
+    [string]$Version = "",
     [string]$Python = "",
     [string]$Dotnet = "",
     [switch]$SkipTests,
@@ -12,6 +12,7 @@ param(
 $ErrorActionPreference = "Stop"
 
 $desktopRoot = (Resolve-Path -LiteralPath $PSScriptRoot).Path
+$Version = & (Join-Path $desktopRoot "release-version.ps1") -Version $Version
 $repoRoot = (Resolve-Path -LiteralPath (Join-Path $desktopRoot "..")).Path
 $distRoot = Join-Path $desktopRoot "dist"
 $nativeOut = Join-Path $distRoot "native"
@@ -210,6 +211,8 @@ try {
     "BuiltAt=$([DateTimeOffset]::UtcNow.ToString("o"))"
 ) | Set-Content -LiteralPath (Join-Path $portableRoot "BUILD-INFO.txt") -Encoding UTF8
 
+& (Join-Path $desktopRoot "package-docs.ps1") -OutputRoot $portableRoot -PackageKind Portable -Version $Version -Runtime $Runtime
+
 $zipPath = Join-Path $distRoot "jst-batch-inbound-desktop-$Version-$Runtime.zip"
 if (Test-Path -LiteralPath $zipPath) {
     Remove-Item -LiteralPath $zipPath -Force
@@ -226,7 +229,7 @@ $hashPath = Join-Path $distRoot "SHA256SUMS.txt"
 ) | Set-Content -LiteralPath $hashPath -Encoding ASCII
 
 Write-Host "== Verify portable package =="
-& $verifyScript -PackageRoot $portableRoot
+& $verifyScript -PackageRoot $portableRoot -Version $Version -Runtime $Runtime
 if ($LASTEXITCODE -ne 0) {
     throw "Package verification failed with exit code $LASTEXITCODE"
 }

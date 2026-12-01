@@ -101,6 +101,7 @@ from backup import BackupManager, VERSION
 import restore
 import exportfiles
 from operations import Operations
+from reconciliation import is_supervisor
 from pda import PdaHost
 from download import InstallerHost
 from remote_access import RemoteHost
@@ -1044,7 +1045,7 @@ STATE_LOCK.register_audit(lambda: _locked_connections(audit=True))
 def rematch_other_inbound(po_id, owner, auth):
     """新采购单在其他收货方式（无采购单 / 联合）里有没有入库记录；有则返回那种方式的名字。"""
     # 4.1.8：只拦还没处理完的入库记录；那边已完成的入库是另一批货，换过来不会重复（同物流单号另有核对）
-    sql = ("SELECT 1 FROM inbound_job j JOIN session s ON s.id=j.session_id WHERE j.status NOT IN ('rejected','complete')"
+    sql = ("SELECT 1 FROM inbound_job j JOIN session s ON s.id=j.session_id WHERE j.status NOT IN ('rejected','complete','closed_no_order')"
            " AND s.po_id=? AND COALESCE(s.owner_co_id,'')=? AND COALESCE(s.auth_co_id,'')=? LIMIT 1")
     args = (str(po_id), str(owner or ""), str(auth or ""))
     for name, store in purchase_sources().items():
@@ -1063,7 +1064,7 @@ def cross_receipt_guard(store,sid):
     if JOINT.instance is None and not os.path.exists(os.path.join(DATA,'joint_receipts.db')):return
     target=store.get_session(sid)
     from purchase_watch import identity
-    for row in JOINT.store.db.execute("SELECT j.*,s.po_id,s.owner_co_id,s.auth_co_id,t.group_sid FROM inbound_job j JOIN session s ON s.id=j.session_id JOIN joint_stage t ON t.sid=s.id WHERE j.status<>'rejected'"):
+    for row in JOINT.store.db.execute("SELECT j.*,s.po_id,s.owner_co_id,s.auth_co_id,t.group_sid FROM inbound_job j JOIN session s ON s.id=j.session_id JOIN joint_stage t ON t.sid=s.id WHERE j.status NOT IN ('rejected','closed_no_order')"):
         j=dict(row)
         if store is JOINT.store and j['session_id']==sid:continue
         if identity(j)!=identity(target):continue
@@ -1130,13 +1131,10 @@ def restore_pending():
 
 
 def restore_source(q):
-    """id = folder name under data/backups (no traversal); path = explicit folder/manifest/zip."""
+    """id = listed backup identifier (legacy folder names accepted); path = explicit source."""
     bid, path = str(q.get("id") or "").strip(), str(q.get("path") or "").strip()
     if bid:
-        for row in restore.list_backups(BACKUPS.root):
-            if os.path.basename(row["directory"]) == bid:
-                return row["directory"]
-        raise ValueError("找不到该备份")
+        return BACKUPS.resolve(bid)
     if path:
         if not os.path.exists(path):
             raise ValueError("找不到备份文件：%s" % path)
@@ -1163,7 +1161,7 @@ def restore_blockers():
             dbs.append((label, sqlite3.connect(uri, uri=True, timeout=5), True))
     for label, db, own in dbs:
         try:
-            if _restore_busy_rows(db, "SELECT COUNT(*) FROM inbound_job WHERE status NOT IN ('complete','rejected')"):
+            if _restore_busy_rows(db, "SELECT COUNT(*) FROM inbound_job WHERE status NOT IN ('complete','rejected','closed_no_order')"):
                 out.append("%s有未完成的入库" % label)
         finally:
             if own:
@@ -1337,6 +1335,33 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         if self.command != "HEAD" and body:
             self.wfile.write(body)
+
+    def _send_file(self, code, path, ctype="application/octet-stream", extra=None, remove=False):
+        """Send a known-size file in bounded chunks, optionally deleting it afterwards."""
+        try:
+            size = os.path.getsize(path)
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(size))
+            self.send_header("Cache-Control", "no-store")
+            if self.close_connection and not any(k.lower() == "connection" for k in (extra or {})):
+                self.send_header("Connection", "close")
+            for k, v in (extra or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            if self.command != "HEAD":
+                with open(path, "rb") as source:
+                    while True:
+                        chunk = source.read(64 * 1024)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+        finally:
+            if remove:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
 
     def _json(self, obj, code=200):
         self._oplog_resp = obj
@@ -1621,10 +1646,11 @@ class Handler(BaseHTTPRequestHandler):
     # holds state_lock (heartbeat feeds the watchdog). Every other /api/* GET runs
     # under state_lock so it cannot interleave with a locked POST on the shared
     # SQLite connection or the shared JstClient session.
-    LOCK_FREE_GETS = frozenset(("/api/heartbeat", "/api/pda/download/status",
+    LOCK_FREE_GETS = frozenset(("/api/heartbeat", "/api/pda/download/status", "/api/backup/status",
                                 "/api/report/clipboard/status", "/api/remote/status",
                                 "/api/update/status", "/api/diag/info", "/api/diag/logs",
-                                "/api/errors/codes", "/api/export-dir", "/api/export-dir/target"))
+                                "/api/errors/codes", "/api/export-dir", "/api/export-dir/target",
+                                "/api/oplog/export"))
 
     def do_GET(self):
         self._rid = diaglog.new_request_id()
@@ -1712,14 +1738,23 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/pda/download/status":
             return self._ok(**DOWNLOAD.status())
 
-        if path in ("/api/backup/status", "/api/pda/status", "/api/operations", "/api/operations/export"):
+        if path == "/api/backup/status":
+            try:
+                return self._ok(**BACKUPS.status())  # Shared drives must not hold the business lock.
+            except Exception as e:
+                return self._fail(str(e))
+
+        if path in ("/api/pda/status", "/api/operations", "/api/operations/export", "/api/operations/detail"):
             try:
                 with state_lock:
-                    if path == "/api/backup/status": return self._ok(**BACKUPS.status())
                     if path == "/api/pda/status": return self._ok(**LAN.status())
+                    review = not getattr(self, "_pda_request", False)
+                    if path == "/api/operations/detail":
+                        return self._ok(record=OPERATIONS.detail(q.get("kind"), q.get("ref"), review=review),
+                                        can_reconcile=review and is_supervisor(JST))
                     if path == "/api/operations/export":
                         return self._send(200, OPERATIONS.export(), "text/csv; charset=utf-8", {"Content-Disposition": "attachment; filename=operations.csv"})
-                    return self._ok(rows=OPERATIONS.rows())
+                    return self._ok(rows=OPERATIONS.rows(review=review), can_reconcile=review and is_supervisor(JST))
             except Exception as e:
                 return self._fail(str(e))
 
@@ -1732,8 +1767,11 @@ class Handler(BaseHTTPRequestHandler):
                                     min_retention_days=MIN_RETENTION_DAYS, max_retention_days=MAX_RETENTION_DAYS)
                 if path == "/api/oplog/export":
                     fn = "operation-log-%s.csv" % datetime.now().strftime("%Y%m%d-%H%M%S")
-                    return self._send(200, OPLOG.export_csv(q), "text/csv; charset=utf-8",
-                                      {"Content-Disposition": "attachment; filename=%s" % fn})
+                    result = OPLOG.export_csv_file(q)
+                    return self._send_file(200, result["path"], "text/csv; charset=utf-8",
+                                           {"Content-Disposition": "attachment; filename=%s" % fn,
+                                            "X-OpLog-Matched": str(result["total"]),
+                                            "X-OpLog-Exported": str(result["exported"])}, remove=True)
                 return self._ok(**OPLOG.query(q, q.get("limit") or 500, q.get("offset") or 0))
             except Exception as e:
                 return self._fail(str(e))
@@ -1821,7 +1859,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/inbound/preview":
             try:
                 with state_lock:
-                    return self._ok(**INBOUND.preview(int(q.get("sid") or 0), q.get("wh_id"), mode=q.get("mode")))
+                    return self._ok(**INBOUND.preview(int(q.get("sid") or 0), q.get("wh_id"), mode=q.get("mode"),
+                                                      allocation=q.get("allocation") == "1"))
             except Exception as e:
                 return self._fail(str(e))
 
@@ -2247,6 +2286,61 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             return self._fail(str(e))
 
+    def _post_api_inbound_allocation(self):
+        b = self._body()
+        try:
+            if not str(b.get("wh_id") or "").strip():
+                raise ValueError("请先选择入库仓库并重新预览")
+            draft = INBOUND.save_allocation(int(b.get("sid") or 0), str(b.get("fingerprint") or ""),
+                b.get("allocations"), str(b["wh_id"]), mode=b.get("mode"),
+                expected_draft=b.get("expected_draft", ""))
+            return self._ok(draft=draft, msg="本地分配草稿已保存并回读核对，尚未写入 ERP。")
+        except Exception as e:
+            return self._fail(str(e))
+
+    def _inbound_reconcile(self, closing=False):
+        from inbound_reconcile import InboundReconciliation, permitted
+        # Host / Origin / native-token 校验已由桌面入口执行；还必须校验真实连接双方地址。
+        try:
+            local = (ipaddress.ip_address(self.client_address[0]).is_loopback and
+                     ipaddress.ip_address(self.server.server_address[0]).is_loopback)
+        except ValueError:
+            local = False
+        if not local:
+            return self._fail('人工结案仅限本机电脑端操作', code=403)
+        if not permitted(JST):
+            return self._fail('当前ERP身份没有人工结案权限，请由主机管理员授权', code=403)
+        try:
+            b = self._body()
+            source = b.get('source')
+            sid, job_id = int(b.get('sid') or 0), int(b.get('job_id') or 0)
+            if source == 'receipt':
+                service = INBOUND
+            elif source == 'unplanned':
+                service = UNPLANNED.inbound
+            elif source == 'joint':
+                stage = JOINT.stage(sid)
+                if stage['cancelled']:
+                    raise InboundError('分配已取消，不能结案')
+                JOINT.group(stage['group_sid'])
+                service = JOINT.inbound
+            else:
+                raise InboundError('请选择明确的入库记录来源')
+            reconcile = InboundReconciliation(service, source)
+            if not closing:
+                return self._ok(**reconcile.preview(sid, job_id))
+            job = reconcile.close(sid, job_id, b)
+            return self._ok(job={k: v for k, v in job.items() if k != 'snapshot_json'},
+                            msg='已登记ERP查无原单并结案；未创建或重发入库单。请重新预览并明确确认下一次生成。')
+        except Exception as e:
+            return self._fail(str(e))
+
+    def _post_api_inbound_reconcile_preview(self):
+        return self._inbound_reconcile()
+
+    def _post_api_inbound_reconcile_close(self):
+        return self._inbound_reconcile(closing=True)
+
     def _post_api_inbound_create(self):
         b = self._body()
         if b.get("confirmed") is not True:
@@ -2298,13 +2392,15 @@ class Handler(BaseHTTPRequestHandler):
     def _restore_get(self, path, q):
         try:
             if path == "/api/restore/list":
-                return self._ok(backups=restore.list_backups(BACKUPS.root), pending=restore_pending(),
+                with state_lock.released("backup-list"):
+                    rows = BACKUPS.list_backups()
+                return self._ok(backups=rows, pending=restore_pending(),
                                 blockers=restore_blockers())
             if path == "/api/restore/preview":
-                src = restore_source(q)
-                v = restore.verify(src) if os.path.isdir(src) else {"ok": True, "errors": []}
-                pv = restore.preview(src, DATA) if os.path.isdir(src) else None
-                return self._ok(verify={"ok": v["ok"], "errors": v["errors"]}, preview=pv,
+                with state_lock.released("backup-preview"):
+                    src = restore_source(q)
+                    inspected = restore.preview_source(src, DATA)
+                return self._ok(verify=inspected["verify"], preview=inspected["preview"],
                                 blockers=restore_blockers())
             if path == "/api/restore/result":
                 rp = os.path.join(DATA, restore.RESULT)
@@ -2335,6 +2431,16 @@ class Handler(BaseHTTPRequestHandler):
             src = restore_source(b)
         except Exception as e:
             return self._fail(str(e), code=400)
+        # Preview is advisory. Recheck the selected source immediately before
+        # creating the pre-restore backup, and stage() verifies it once more
+        # after extraction so a changed ZIP cannot bypass the gate.
+        inspected = restore.preview_source(src, DATA)
+        checked = inspected["verify"]
+        if not checked["ok"]:
+            return self._fail("备份校验失败，未恢复：" + "；".join(checked["errors"]))
+        check_errors = inspected["preview"]["inbound_check_errors"]
+        if check_errors:
+            return self._fail("入库记录未能完整核对，未恢复：" + "；".join(check_errors))
         try:
             pre = BACKUPS.create("pre-restore")
         except Exception as e:
@@ -2359,9 +2465,19 @@ class Handler(BaseHTTPRequestHandler):
     def _post_api_backup_create(self):
         self._body()
         try:
-            return self._ok(backup=BACKUPS.create("manual"), **BACKUPS.status())
+            manifest = BACKUPS.create("manual")
+            with state_lock.released("backup-status"):
+                status = BACKUPS.status()
+            return self._ok(backup=manifest, **status)
         except Exception as e:
             return self._fail("备份失败：" + str(e))
+
+    def _post_api_backup_settings(self):
+        try:
+            return self._ok(**BACKUPS.update_settings(self._body()),
+                            note="备份设置已保存；清理仅在下一份自动备份成功并校验后执行。旧目录中的备份仍保留。")
+        except (ValueError, OSError) as e:
+            return self._fail("备份设置未保存：" + str(e), code=400)
 
     def _post_api_pda_download_start(self):
         b = self._body()
@@ -2440,6 +2556,17 @@ class Handler(BaseHTTPRequestHandler):
         try:
             OPERATIONS.note(str(b.get("kind") or ""), str(b.get("ref") or ""), b.get("text", ""), self._actor())
             return self._ok(msg="备注已追加；未解锁或重新执行任何操作")
+        except Exception as e:
+            return self._fail(str(e))
+
+    def _post_api_operations_reconcile(self):
+        if getattr(self, "_pda_request", False):
+            return self._fail("人工对账结案只能由授权主管在电脑端操作", code=403)
+        try:
+            result = OPERATIONS.reconcile(self._body(), self._actor())
+            return self._ok(resolution=result, msg="已人工对账结案；未重放扫码、未修改实收或ERP库存")
+        except PermissionError as e:
+            return self._fail(str(e), code=403, error_code="E-REQ-1403")
         except Exception as e:
             return self._fail(str(e))
 

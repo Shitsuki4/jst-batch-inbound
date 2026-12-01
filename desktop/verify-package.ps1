@@ -1,7 +1,9 @@
 param(
     [Parameter(Mandatory = $true)]
     [string]$PackageRoot,
-    [switch]$SkipBackendStart
+    [switch]$SkipBackendStart,
+    [string]$Version = "",
+    [string]$Runtime = "win-x64"
 )
 
 $ErrorActionPreference = "Stop"
@@ -48,6 +50,8 @@ foreach ($asset in @("index.html", "remote.js", "remote.css", "icon.svg")) {
 if (Test-Path -LiteralPath (Join-Path $package "installed-mode.txt")) {
     throw "Portable package must not contain installed-mode.txt"
 }
+
+& (Join-Path $PSScriptRoot "package-docs.ps1") -OutputRoot $package -PackageKind Portable -Version $Version -Runtime $Runtime -VerifyOnly
 
 if (-not $SkipBackendStart) {
     $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)

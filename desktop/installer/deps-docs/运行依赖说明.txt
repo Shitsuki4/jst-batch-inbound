@@ -1,7 +1,13 @@
-﻿收货小助手运行依赖
+﻿收货小助手 {{APP_VERSION}} 运行依赖
 ==================
 
 本目录由「收货小助手运行依赖安装程序」安装，供收货小助手便携版（ZIP）离线使用：
+
+包版本来自项目 <Version>；随包类型：{{PACKAGE_KIND}}。
+安装文件名示例：收货小助手-{{APP_VERSION}}-运行依赖安装程序.exe
+发布下载名示例：ReceivingAssistant-Deps-{{APP_VERSION}}-Setup.exe
+配套便携包：jst-batch-inbound-desktop-{{APP_VERSION}}-{{RUNTIME}}.zip
+自定义命名时以实际文件名为准；业务设备验收记录见配套便携包内的「现场设备发版验收记录.md」。
 
 - ffmpeg\     FFmpeg / ffprobe（Gyan.dev 8.1.2 full_build，GPLv3，许可见 ffmpeg\LICENSE 与 README.txt）
               来源构建：https://github.com/GyanD/codexffmpeg/releases/tag/8.1.2

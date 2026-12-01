@@ -11,7 +11,7 @@ WebView2 工作区；Python 服务负责聚水潭业务、SQLite 数据、PDA �
 - 用户在设置中明确关闭后，开关会原子写入 `native-settings.json`，关闭软件再打开仍保持关闭。
 - 旧配置缺少这两个开关时会按默认开启迁移；损坏配置会保留原文件并保护性关闭录像。
 - 未配置磁盘预警 GB 和停止 GB 时不会开始录像，也不会自动填入阈值。
-- 单段录像上限（设置 → 视频举证 → 单段录像上限）：时长（分钟，0～1440）和大小（GB，可带两位小数，如 0.5、1.5；0 或 0.01～1024），默认都是 0 = 不限制，旧配置缺少这两项时按 0 处理；早先按 MB 保存的配置读取时自动换算为 GB（字节数不变，再次保存只写 GB）。任一上限先到即像手动结束一样正常收尾当前片段（停止进程、ffprobe 验证、写索引），随后为同一物流单号自动开始新片段（文件名按“单号_时分秒_序号”续号），不会停录；状态栏和录像诊断显示“已达单段上限，自动续录第 N 段”和本单自动分段次数。续录时有几秒相机重启间隙。
+- 单段录像上限（设置 → 视频举证 → 单段录像上限）：时长（分钟，0～1440）和大小（GB，可带两位小数，如 0.5、1.5；0 或 0.01～1024），默认都是 0 = 不限制，旧配置缺少这两项时按 0 处理；早先按 MB 保存的配置读取时自动换算为 GB（字节数不变，再次保存只写 GB）。仅启用时长上限时，同一 FFmpeg 进程使用 segment muxer 持续采集并自动写入不同 MP4，切段对齐下一视频帧。启用大小上限（包括同时设置时长）时，FFmpeg 仍只运行一个设备采集和编码进程，把独立 H.264 GOP 的 fragmented MP4 通过本机回环连接流给分段器；录像、相机、叠字和预览不会在分段边界重启，旧段在有界后台队列中重封装、核验并写入索引。大小和时长同时配置时，第一项达到后在下一个独立 GOP 边界切段，大小阈值最多多写一个约 0.2 秒 GOP，实际字节超出取决于分辨率和画面码率。各 MP4 独立可解码，继承物流号、备注及售后保护。索引保留本段时长、采集时间戳、局部回放时间和扫码定位；仅时长段继续使用采集时间轴缺失检测及回放缺失提示。FFmpeg/磁盘故障、崩溃或突然断电可能留下尚未核验的 MP4 或临时 remux 文件；此类文件保留诊断且不会假报 saved，清理前应先检查。
 - 快递单登记（express.html，录像来源“快递单”）：扫物流单号即开始 / 切换录像，与无采购单收货同一路径；改正在录像的单号同样弹窗询问；录像归档到“快递单_登记+批次号”目录，叠字“采购：快递单登记（不关联采购单）”。
 - 修改物流单号（改单号）不再停录：若改的正是正在录像的物流单，业务界面弹窗询问“是否按新单号重新录制？”。选“是”：保存当前片段并按新单号开始新片段（与切换单号同一路径）；选“否”：当前录像原样继续，不中断，文件名、叠字和索引里的物流号保持原单号（商品与数量叠字照常更新）；若该片段随后达到单段上限，仍以原单号自动续录。改其他物流单不影响当前录像；已手动结束录像时改单号不会擅自开录，只更新“继续本单新一段”使用的单号。
 - 30 秒测试录像只能由用户明确点击，启动软件不会主动访问摄像头。
@@ -52,7 +52,7 @@ powershell -ExecutionPolicy Bypass -File desktop/build-windows.ps1 -SkipTests
 ```
 
 执行真实 FFmpeg 合成源录像测试，验证 30 秒录制、文件增长、帧率、分辨率、逐帧解码和
-跨时间画面变化：
+跨时间画面变化；`--continuous` 另验证时长及大小上限下的单进程采集：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File desktop/build-windows.ps1 -SkipTests -RunSynthetic
@@ -60,6 +60,29 @@ powershell -ExecutionPolicy Bypass -File desktop/build-windows.ps1 -SkipTests -R
 
 `-RunSynthetic` 需要 `SYNTH_FFMPEG`、`SYNTH_FFPROBE`，或 PATH 中可用的
 `ffmpeg.exe`、`ffprobe.exe`。该测试使用 lavfi 合成画面，不访问真实摄像头。
+
+### 现场设备发版验收与随包版本
+
+候选版本的设备验收从 [现场设备发版验收记录模板](installer/docs/现场设备发版验收记录.md) 进入。
+便携包、离线完整包和升级包都会携带生成后的模板，随包 `先读我.html` 和 `使用说明.md` 均有入口。
+每个候选包及设备 / 驱动组合复制一份，记录版本、包名与 SHA256、型号、相机跨两次切段的时间码、
+扫码枪连扫的初始与最终实收、PDA 重连前后的请求号和状态及最终件数。模板默认“未执行”，现场人员填写并附证据后才形成实测记录。
+
+四个构建脚本的默认版本由 `src/Receiving.Native.csproj` 的 `<Version>` 读取；
+显式 `-Version` 与项目不一致会在组装前报错。`package-docs.ps1` 用该版本生成首页、使用说明、
+验收模板、运行依赖说明及文件名示例，保留源码模板不变；生成后回读校验，便携包验收还会独立复核文档与 `BUILD-INFO.txt`。
+离线和升级构建会先核对输入便携包的文档及版本，避免把旧包标成新版本。
+
+只预览随包文档或验证现有 payload，无需安装、不启动业务服务：
+
+```powershell
+# 输出到仓库内的专用构建目录；不安装、不连接 ERP
+powershell -ExecutionPolicy Bypass -File desktop/package-docs.ps1 -OutputRoot desktop/build/docs-preview -PackageKind Portable
+# 只读核对实际便携 payload；离线 / 升级可改 PackageKind 为 Offline / Upgrade
+powershell -ExecutionPolicy Bypass -File desktop/package-docs.ps1 -OutputRoot desktop/dist/portable -PackageKind Portable -VerifyOnly
+# 隔离的文档生成、版本漂移与打包回归（不运行安装卸载验收）
+python desktop/tests/release_docs_test.py
+```
 
 ## 产物
 
@@ -350,6 +373,20 @@ SHA256，然后依次构建便携 ZIP、编译完整离线安装程序并跑安�
 编译升级安装程序并跑验收，最后把便携 ZIP、离线安装程序、运行依赖安装程序与升级安装程序一起作为产物上传；
 标签构建会把它们发布到 Release（升级安装程序显示名 `收货小助手-<版本>-升级安装程序.exe`），并在
 Release 说明里写入运行组件要求。
+
+### 可选的 Windows 发布签名
+
+`desktop/sign-release.ps1` 会对三个安装程序做 Authenticode 签名，要求 SHA256 文件摘要算法和
+HTTPS 时间戳，并在签名后重新验证签名、时间戳和发布者，再按签名后的字节重写
+`SHA256SUMS.txt`。脚本默认是 `-Mode VerifyOnly`；只有受保护发布 job 明确传入
+`-Mode Sign -EnableSigning` 才会执行真实签名。
+
+工作流中的签名 job 只有在 tag 发布或主分支的受控附加发布、仓库变量
+`WINDOWS_SIGNING_ENABLED=true` 且 `windows-signing` 环境获准时才运行。该环境需要提供
+`WINDOWS_SIGNING_PFX_BASE64` 和 `WINDOWS_SIGNING_PFX_PASSWORD` secrets，以及需与签名证书完整主体
+完全一致的 `WINDOWS_SIGNING_PUBLISHER` variable；可选提供 `WINDOWS_SIGNING_TIMESTAMP_URL`。证书不写入仓库；
+PR job 不具备签名 job 的条件，也不会读取这些 secrets。未启用签名环境时，现有发布 job 仍上传
+未签名产物，并保留原有 SHA256 校验路径。
 
 要把产物补传到已存在的 Release（例如 `desktop-v4.1.8`），在手动触发时填写
 `publish_release_tag` 输入框即可。

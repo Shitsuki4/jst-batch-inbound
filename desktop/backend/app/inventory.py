@@ -13,6 +13,7 @@ from urllib.parse import urlencode
 from inbound import text, json_text
 from jst import CallbackRejected
 from statelock import unlocking, keyed
+from reconciliation import is_supervisor, migrate as migrate_reconciliation, resolution
 
 
 class InventoryError(ValueError):
@@ -160,7 +161,9 @@ class InventoryService:
             created REAL NOT NULL, updated REAL NOT NULL, error TEXT NOT NULL DEFAULT '')""")
         self.db.execute("CREATE INDEX IF NOT EXISTS inventory_op_identity ON inventory_op(identity,status)")
         self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS inventory_one_active ON inventory_op(identity) WHERE status IN ('sending','unknown')")
+        self.db.execute("UPDATE inventory_op SET status='unknown' WHERE status='sending'")
         self.db.commit()
+        migrate_reconciliation(self.db)
 
     def api(self, owner, auth):
         return InventoryAPI(self.client, owner, auth)
@@ -232,27 +235,37 @@ class InventoryService:
         self.db.commit()
         return self.get(token)
 
-    def get(self, token):
+    def get(self, token, review=False):
         row = self.db.execute("SELECT * FROM inventory_op WHERE token=?", (text(token),)).fetchone()
         if not row:
             raise InventoryError("找不到盘点记录，请重新查询预览")
-        if not self.client.uid or text(self.client.coid) != row["login_co_id"] or text(self.client.uid) != row["login_uid"]:
+        if (not self.client.uid or text(self.client.coid) != row["login_co_id"] or
+                (text(self.client.uid) != row["login_uid"] and not (review and is_supervisor(self.client)))):
             raise InventoryError("请使用创建盘点记录的原账号登录")
         r = dict(row)
         r["snapshot"] = json.loads(r.pop("snapshot_json"))
         r.pop("identity", None)
+        r["resolution"] = resolution(self.db, "inventory", r["token"], self.client.coid)
         return r
 
     def update(self, token, status, error=""):
-        self.db.execute("UPDATE inventory_op SET status=?,updated=?,error=? WHERE token=?", (status, time.time(), error, token))
+        self.db.execute("UPDATE inventory_op SET status=?,updated=?,error=? WHERE token=? AND status!='closed'", (status, time.time(), error, token))
         self.db.commit()
 
-    def history(self):
+    def history(self, review=False):
         if not self.client.uid:
             return []
-        rows = self.db.execute("SELECT token FROM inventory_op WHERE login_co_id=? AND login_uid=? AND status!='preview' ORDER BY created DESC LIMIT 100",
-            (text(self.client.coid), text(self.client.uid))).fetchall()
-        return [self.get(r["token"]) for r in rows]
+        # Pending work is never truncated by the recent-completed history limit.
+        account = "login_co_id=?"
+        args = [text(self.client.coid)]
+        if not (review and is_supervisor(self.client)):
+            account += " AND login_uid=?"
+            args.append(text(self.client.uid))
+        rows = self.db.execute("SELECT token FROM inventory_op WHERE (" + account + ") AND "
+            "(status IN ('sending','unknown') OR token IN (SELECT token FROM inventory_op WHERE (" + account + ") "
+            "AND status NOT IN ('preview','sending','unknown') ORDER BY created DESC,token LIMIT 100)) "
+            "ORDER BY (status IN ('sending','unknown')) DESC,created DESC,token", args + args).fetchall()
+        return [self.get(r["token"], review=review) for r in rows]
 
     def submit(self, token):
         # 同一 token 的提交 / 回读串行：远程调用在 state_lock 外，必须防止并发重复写入。

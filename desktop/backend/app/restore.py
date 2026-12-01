@@ -8,10 +8,12 @@ from contextlib import closing
 from datetime import datetime
 import hashlib
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath
 import shutil
 import sqlite3
+import tempfile
 import time
 import zipfile
 
@@ -75,9 +77,12 @@ def _write_json_atomic(path, obj):
 
 def _load_manifest(backup_dir):
     try:
-        return json.loads((Path(backup_dir) / "manifest.json").read_text(encoding="utf-8"))
+        manifest = json.loads((Path(backup_dir) / "manifest.json").read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
         raise RestoreError("无法读取 manifest.json：%s" % e)
+    if not isinstance(manifest, dict):
+        raise RestoreError("manifest.json 不是对象")
+    return manifest
 
 
 def list_backups(backups_dir):
@@ -88,28 +93,37 @@ def list_backups(backups_dir):
     for mp in sorted(root.glob("*/manifest.json"), reverse=True):
         try:
             m = json.loads(mp.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            if not isinstance(m, dict):
+                continue
+            files = m.get("files") or []
+            created = float(m.get("created") or 0)
+            if not math.isfinite(created):
+                continue
+            label = datetime.fromtimestamp(created).strftime("%Y-%m-%d %H:%M:%S") if created else ""
+            size = sum(int(f.get("bytes") or 0) for f in files)
+            names = [f.get("name") for f in files]
+        except (OSError, ValueError, TypeError, AttributeError, OverflowError):
             continue
-        files = m.get("files") or []
-        created = m.get("created") or 0
         reason = m.get("reason", "")
+        if not isinstance(reason, str):
+            continue
         out.append({
             "directory": str(mp.parent),
             "created": created,
-            "time": datetime.fromtimestamp(created).strftime("%Y-%m-%d %H:%M:%S") if created else "",
+            "time": label,
             "reason": reason,
             "reason_label": REASON_LABELS.get(reason, reason or "未知"),
             "version": m.get("version", ""),
             "format": m.get("format", 0),
             "complete": bool(m.get("complete")),
-            "size": sum(int(f.get("bytes") or 0) for f in files),
-            "dbs": [f.get("name") for f in files],
+            "size": size,
+            "dbs": names,
         })
     return out
 
 
-def verify(backup_dir):
-    """Return {"ok", "errors", "manifest"}; never raises for bad backups."""
+def _verify_directory(backup_dir):
+    """Verify an already materialized backup directory."""
     d = Path(backup_dir)
     errors = []
     try:
@@ -123,10 +137,16 @@ def verify(backup_dir):
     if not m.get("complete"):
         errors.append("备份未完成（manifest complete=false）")
     files = m.get("files") or []
+    if not isinstance(files, list):
+        errors.append("manifest 的 files 不是列表")
+        files = []
     if not files:
         errors.append("备份不含任何数据库")
     seen = set()
     for f in files:
+        if not isinstance(f, dict):
+            errors.append("manifest 含无效的文件记录：%r" % (f,))
+            continue
         name = f.get("name", "")
         if name not in ALLOWED_NAMES or name in seen:
             errors.append("非法或重复的文件名：%r" % name)
@@ -136,7 +156,12 @@ def verify(backup_dir):
         if not p.is_file():
             errors.append("缺少文件：" + name)
             continue
-        if _sha256(p) != f.get("sha256"):
+        try:
+            digest = _sha256(p)
+        except OSError as e:
+            errors.append("无法读取文件 %s：%s" % (name, e))
+            continue
+        if digest != f.get("sha256"):
             errors.append("校验和不一致：" + name)
             continue
         try:
@@ -147,6 +172,26 @@ def verify(backup_dir):
         except sqlite3.Error as e:
             errors.append("无法打开数据库 %s：%s" % (name, e))
     return {"ok": not errors, "errors": errors, "manifest": m}
+
+
+def verify(backup_dir):
+    """Return {"ok", "errors", "manifest"}; never raises for bad backups.
+
+    ZIP sources are extracted into a private temporary directory first, so
+    preview and execution use the same manifest, checksum and SQLite checks as
+    folder backups without leaving extracted files behind.
+    """
+    d = Path(backup_dir)
+    if d.is_file() and d.suffix.lower() == ".zip":
+        try:
+            with tempfile.TemporaryDirectory(prefix="restore-verify-") as temp:
+                _extract_zip(d, temp)
+                return _verify_directory(temp)
+        except (RestoreError, OSError) as e:
+            return {"ok": False, "errors": [str(e)], "manifest": None}
+    if d.is_file() and d.name == "manifest.json":
+        d = d.parent
+    return _verify_directory(d)
 
 
 def _counts(path):
@@ -236,6 +281,29 @@ def preview(backup_dir, data_dir):
             "inbound_check_errors": errors}
 
 
+def preview_source(src, data_dir):
+    """Verify and preview a folder, manifest path, or ZIP backup.
+
+    The returned shape is suitable for the restore preview API. ZIP contents
+    live only for the duration of this call; callers must not use the returned
+    preview as an execution authorization because stage() verifies again.
+    """
+    source = Path(src)
+    if source.is_file() and source.suffix.lower() == ".zip":
+        try:
+            with tempfile.TemporaryDirectory(prefix="restore-preview-") as temp:
+                _extract_zip(source, temp)
+                checked = _verify_directory(temp)
+                return {"verify": {"ok": checked["ok"], "errors": checked["errors"]},
+                        "preview": preview(temp, data_dir) if checked["ok"] else None}
+        except (RestoreError, OSError) as e:
+            return {"verify": {"ok": False, "errors": [str(e)]}, "preview": None}
+    directory = source.parent if source.is_file() and source.name == "manifest.json" else source
+    checked = _verify_directory(directory)
+    return {"verify": {"ok": checked["ok"], "errors": checked["errors"]},
+            "preview": preview(directory, data_dir) if checked["ok"] else None}
+
+
 def _safe_zip_members(zf):
     picked = {}
     for info in zf.infolist():
@@ -243,7 +311,7 @@ def _safe_zip_members(zf):
         if info.is_dir():
             continue
         p = PurePosixPath(raw)
-        if raw.startswith("/") or ":" in raw or ".." in p.parts or len(p.parts) > 2:
+        if not raw or "\x00" in raw or raw.startswith("/") or ":" in raw or ".." in p.parts or len(p.parts) > 2:
             raise RestoreError("压缩包含不安全路径：%r" % info.filename)
         if p.name not in ZIP_WHITELIST:
             raise RestoreError("压缩包含不允许的文件：%r" % info.filename)
@@ -253,6 +321,21 @@ def _safe_zip_members(zf):
     if "manifest.json" not in picked:
         raise RestoreError("压缩包缺少 manifest.json")
     return picked
+
+
+def _extract_zip(src, destination):
+    """Extract only whitelisted ZIP members into an empty private directory."""
+    destination = Path(destination)
+    try:
+        with zipfile.ZipFile(src) as zf:
+            for name, info in _safe_zip_members(zf).items():
+                target = destination / name
+                with zf.open(info) as fin, open(target, "xb") as fout:
+                    shutil.copyfileobj(fin, fout, 1024 * 1024)
+    except RestoreError:
+        raise
+    except Exception as e:
+        raise RestoreError("无法读取压缩包：%s" % e)
 
 
 def _rmtree(path):
@@ -268,10 +351,7 @@ def stage(src, data_dir):
     tmp.mkdir(parents=True)
     try:
         if src.is_file() and src.suffix.lower() == ".zip":
-            with zipfile.ZipFile(src) as zf:
-                for name, info in _safe_zip_members(zf).items():
-                    with zf.open(info) as fin, open(tmp / name, "wb") as fout:
-                        shutil.copyfileobj(fin, fout)
+            _extract_zip(src, tmp)
         else:
             sdir = src.parent if src.is_file() and src.name == "manifest.json" else src
             if not sdir.is_dir():

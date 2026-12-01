@@ -114,6 +114,16 @@ CREATE TABLE IF NOT EXISTS inbound_line (
     job_id INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ix_inbound_line_job ON inbound_line(job_id);
+-- 人工查无原单结案与原请求分开保存；保留原快照、错误及确认指纹。
+CREATE TABLE IF NOT EXISTS inbound_closure (
+    job_id INTEGER PRIMARY KEY,
+    evidence_json TEXT NOT NULL,
+    closed_at TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS inbound_closure_update BEFORE UPDATE ON inbound_closure
+BEGIN SELECT RAISE(ABORT, '人工结案证据不可修改'); END;
+CREATE TRIGGER IF NOT EXISTS inbound_closure_delete BEFORE DELETE ON inbound_closure
+BEGIN SELECT RAISE(ABORT, '人工结案证据不可删除'); END;
 -- 数据库层保护已占用明细，包括已生成、创建结果不明和待重试的记录。
 CREATE TRIGGER IF NOT EXISTS inbound_line_insert BEFORE INSERT ON line
 WHEN EXISTS (SELECT 1 FROM inbound_batch WHERE batch_id=NEW.batch_id)
@@ -243,13 +253,18 @@ class Store(object):
 
     def get_inbound(self, job_id):
         r = self.db.execute("SELECT * FROM inbound_job WHERE id=?", (job_id,)).fetchone()
-        return dict(r) if r else None
+        return self._inbound_closure(dict(r)) if r else None
+
+    def _inbound_closure(self, job):
+        r = self.db.execute("SELECT evidence_json FROM inbound_closure WHERE job_id=?", (job['id'],)).fetchone()
+        job['closure'] = json.loads(r['evidence_json']) if r else None
+        return job
 
     def inbound_jobs(self, sid):
         rows = self.db.execute(
             "SELECT id,session_id,status,io_id,error,created_at,updated_at,snapshot_json FROM inbound_job "
             "WHERE session_id=? ORDER BY id DESC", (sid,)).fetchall()
-        return [dict(r) for r in rows]
+        return [self._inbound_closure(dict(r)) for r in rows]
 
     def reserve_inbound(self, snapshot, fingerprint, login_co_id):
         ts = now_str()
@@ -279,6 +294,22 @@ class Store(object):
             self.db.execute("UPDATE inbound_job SET status='rejected',error=?,updated_at=?,"
                             "fingerprint=fingerprint || ':rejected:' || id WHERE id=?",
                             (error, now_str(), job_id))
+
+    def close_unknown_inbound(self, job_id, evidence):
+        """CAS 结案和精确释放在一个事务；不改变快照、原错误、数量或原确认指纹。"""
+        ts = now_str()
+        with self.db:
+            changed = self.db.execute(
+                "UPDATE inbound_job SET status='closed_no_order',updated_at=? "
+                "WHERE id=? AND status='unknown' AND io_id=''", (ts, job_id)).rowcount
+            if changed != 1:
+                raise ValueError('仅可结案尚无单号的结果未知请求；记录已变化或已结案')
+            self.db.execute("INSERT INTO inbound_closure VALUES(?,?,?)",
+                            (job_id, json.dumps(evidence, ensure_ascii=False), ts))
+            self.db.execute("DELETE FROM inbound_line WHERE job_id=?", (job_id,))
+            # 第二次部分入库可能共用第一张已完成单的批次锁，绝不能解除其它单的锁。
+            self.db.execute("UPDATE inbound_batch SET job_id=(SELECT MIN(il.job_id) FROM inbound_line il WHERE il.batch_id=inbound_batch.batch_id) WHERE job_id=? AND line_scoped=1 AND EXISTS(SELECT 1 FROM inbound_line il WHERE il.batch_id=inbound_batch.batch_id)", (job_id,))
+            self.db.execute("DELETE FROM inbound_batch WHERE job_id=?", (job_id,))
 
     def update_inbound(self, job_id, status, io_id=None, error=""):
         with self.db:

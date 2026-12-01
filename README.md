@@ -42,7 +42,7 @@
 - 业务数据、设置、登录资料在 `%LOCALAPPDATA%\ReceivingAssistant\v3`，升级时保留；卸载时默认保留，也可以选择删除部分或全部数据。
 - 开始菜单有“卸载收货小助手”。卸载时可选：保留全部数据（默认）/ 自定义保留（收货数据库、录像、导出文件、设置与登录记忆、缓存日志）/ 完全卸载；小助手仍在运行时可选择强制结束后继续。静默卸载支持 `/FORCECLOSE`、`/PURGEDATA`，详见 [`desktop/README.md`](desktop/README.md#卸载)。
 - **升级前请先正常退出小助手**；业务服务还在运行时安装程序会拒绝继续，以免装出新旧混合的文件。
-- 安装包暂未做代码签名，Windows 可能提示“未知发布者”。
+- 安装包签名只在 GitHub Actions 的受保护 `windows-signing` 发布环境中显式启用；未启用时保留现有发布路径，Windows 可能提示“未知发布者”。签名环境会对离线完整包、运行依赖包和升级包做 Authenticode 与时间戳验证，再重新生成最终 `SHA256SUMS.txt`。
 
 首次使用：进入录像设置选择摄像头和录像目录，并**显式保存磁盘预警 / 停止阈值**，未配置阈值时不会开始录像。
 
@@ -101,6 +101,16 @@ git push origin desktop-vX.Y.Z
 
 CI（[`build-desktop-exe.yml`](.github/workflows/build-desktop-exe.yml)）会构建便携 ZIP、离线安装包、运行依赖安装程序和升级安装程序，
 跑完回归与安装 / 覆盖升级 / 卸载验收后创建 GitHub Release。PR 修改 `desktop/**` 时也会自动构建。
+
+随包首页、使用说明和安装文件名示例在构建时从项目 `<Version>` 生成并回读校验。
+发版时还应复制并填写 [现场设备发版验收记录](desktop/installer/docs/现场设备发版验收记录.md)，
+绑定候选包版本、SHA256、设备型号及相机 / 扫码枪 / PDA 的实际测试结果；随包模板和合成源 CI 通过都不等于现场设备通过。
+
+签名发布是可选的受控路径：仓库变量 `WINDOWS_SIGNING_ENABLED=true`、受保护环境
+`windows-signing`，环境中的 `WINDOWS_SIGNING_PFX_BASE64` /
+`WINDOWS_SIGNING_PFX_PASSWORD` secrets 和与签名证书完整主体一致的 `WINDOWS_SIGNING_PUBLISHER` variable
+都配置完成后，tag 发布或主分支手动附加发布才会运行
+`desktop/sign-release.ps1`。证书只在 runner 临时目录中使用并在 job 结束前删除；PR、普通手动构建和未配置环境的发布继续使用现有未签名流程，PR job 不读取发布签名 secrets。
 
 ## 版本记录
 

@@ -7,6 +7,7 @@ import sqlite3
 import sys
 import tempfile
 import threading
+from unittest import mock
 import zipfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -64,6 +65,7 @@ def main():
     lst = restore.list_backups(data / "backups")
     check("list_backups label/dbs", lst and lst[0]["reason_label"] == "手动备份" and "jst.db" in lst[0]["dbs"] and lst[0]["size"] > 0)
     check("verify ok", restore.verify(bdir)["ok"])
+    check("verify accepts manifest path", restore.verify(bdir / "manifest.json")["ok"])
     make_data(data, ["IO1", "IO2", "IO3"], marker="new")
     pv = restore.preview(bdir, data)
     check("preview missing io_ids", pv["missing_inbound_io_ids"] == ["IO3"])
@@ -139,6 +141,12 @@ def main():
     (newer / "manifest.json").write_text(json.dumps(dict(m, format=2)), encoding="utf-8")
     v = restore.verify(newer)
     check("newer format refused", not v["ok"] and "格式" in v["errors"][0])
+    malformed = root / "malformed-manifest"
+    malformed.mkdir()
+    (malformed / "manifest.json").write_text("[]", encoding="utf-8")
+    malformed_result = restore.verify(malformed)
+    check("malformed manifest returns a validation error", not malformed_result["ok"]
+          and any("对象" in e for e in malformed_result["errors"]))
 
     # --- zip-slip refused, good zip accepted ---
     zs = root / "slip.zip"
@@ -158,13 +166,124 @@ def main():
         restore.stage(zx, root / "zx-data")
         check("non-whitelisted zip member refused", False)
     except restore.RestoreError:
-        check("non-whitelisted zip member refused", True)
+        check("non-whitelisted zip member refused",
+              not (root / "zx-data" / restore.PENDING).exists()
+              and not (root / "zx-data" / restore.PENDING_TMP).exists())
     gz = root / "good.zip"
     with zipfile.ZipFile(gz, "w") as z:
         for p in bdir.iterdir():
             z.write(p, "bk/" + p.name)
     restore.stage(gz, root / "gz-data")
     check("zip stage ok", (root / "gz-data" / restore.PENDING / "jst.db").is_file())
+
+    # --- ZIP preview uses the same verification, row counts and inbound warnings as a folder ---
+    zip_data = root / "zip-preview-data"
+    make_data(zip_data, ["Z0"], marker="old")
+    inbound_db(zip_data, "unplanned.db", ["U0"])
+    inbound_db(zip_data, "joint_receipts.db", ["J0"])
+    zip_backup = take_backup(zip_data)
+    make_data(zip_data, ["Z0", "Z1"], marker="new")
+    inbound_db(zip_data, "unplanned.db", ["U0", "U1"])
+    inbound_db(zip_data, "joint_receipts.db", ["J1"])
+    parity_zip = root / "parity.zip"
+    with zipfile.ZipFile(parity_zip, "w") as z:
+        for p in zip_backup.iterdir():
+            z.write(p, "backup/" + p.name)
+    previous_tempdir = tempfile.tempdir
+    tempfile.tempdir = str(root)
+    try:
+        folder_inspection = restore.preview_source(zip_backup, zip_data)
+        zip_inspection = restore.preview_source(parity_zip, zip_data)
+    finally:
+        tempfile.tempdir = previous_tempdir
+    check("zip preview verifies like folder", zip_inspection["verify"] == folder_inspection["verify"]
+          and zip_inspection["verify"]["ok"])
+    check("zip preview has the same counts and inbound warnings",
+          zip_inspection["preview"] == folder_inspection["preview"]
+          and zip_inspection["preview"]["missing_inbound"] == [
+              {"db": "jst.db", "mode": "有采购单收货", "io_ids": ["Z1"]},
+              {"db": "unplanned.db", "mode": "无采购单收货", "io_ids": ["U1"]},
+              {"db": "joint_receipts.db", "mode": "联合收货", "io_ids": ["J1"]}])
+    check("ZIP preview temporary extraction cleaned", not list(root.glob("restore-preview-*")))
+    check("ZIP verify accepts valid backup", restore.verify(parity_zip)["ok"])
+    check("manifest path preview matches folder",
+          restore.preview_source(zip_backup / "manifest.json", zip_data) == folder_inspection)
+    flat_zip = root / "flat.ZIP"
+    with zipfile.ZipFile(flat_zip, "w") as z:
+        for p in zip_backup.iterdir():
+            z.write(p, p.name)
+    check("flat ZIP and uppercase suffix have the same preview",
+          restore.preview_source(flat_zip, zip_data) == folder_inspection)
+
+    # Rejected archive fixtures exercise preview as well as execution. No member
+    # is ever extracted outside the private temporary directory.
+    not_zip = root / "not-a-zip.zip"
+    not_zip.write_bytes(b"not a ZIP archive")
+    missing_manifest = root / "missing-manifest.zip"
+    with zipfile.ZipFile(missing_manifest, "w") as z:
+        z.write(zip_backup / "jst.db", "jst.db")
+    duplicate = root / "duplicate.zip"
+    with zipfile.ZipFile(duplicate, "w") as z:
+        z.write(zip_backup / "manifest.json", "one/manifest.json")
+        z.write(zip_backup / "manifest.json", "two/manifest.json")
+    invalid_archives = [(zs, "不安全路径"), (zx, "不允许"), (not_zip, "无法读取压缩包"),
+                        (missing_manifest, "缺少 manifest.json"), (duplicate, "重复文件")]
+    for directory, message in ((bad, "数据库"), (sha_bad, "校验和"), (newer, "格式"),
+                               (malformed, "不是对象")):
+        archive = root / (directory.name + ".zip")
+        with zipfile.ZipFile(archive, "w") as z:
+            for p in directory.iterdir():
+                z.write(p, "backup/" + p.name)
+        invalid_archives.append((archive, message))
+    previous_tempdir = tempfile.tempdir
+    tempfile.tempdir = str(root)
+    try:
+        for archive, message in invalid_archives:
+            inspected = restore.preview_source(archive, zip_data)
+            check("ZIP preview refuses " + archive.name,
+                  not inspected["verify"]["ok"] and inspected["preview"] is None
+                  and any(message in e for e in inspected["verify"]["errors"]))
+            check("ZIP verify refuses " + archive.name, not restore.verify(archive)["ok"])
+        with mock.patch.object(restore.shutil, "copyfileobj", side_effect=OSError("injected read failure")):
+            inspected = restore.preview_source(parity_zip, zip_data)
+        check("extraction error is reported", not inspected["verify"]["ok"]
+              and inspected["preview"] is None
+              and "injected read failure" in inspected["verify"]["errors"][0])
+        check("all failed ZIP extractions cleaned", not list(root.glob("restore-preview-*"))
+              and not list(root.glob("restore-verify-*")))
+    finally:
+        tempfile.tempdir = previous_tempdir
+    check("ZIP preview does not stage or change current data", marker(zip_data) == "new"
+          and not (zip_data / restore.PENDING).exists() and not (zip_data / restore.PENDING_TMP).exists())
+
+    # A valid preview must not make execution trust a changed ZIP. stage() re-reads,
+    # extracts and verifies the source, and removes its temporary extraction on error.
+    changed_zip = root / "changed-after-preview.zip"
+    changed_zip.write_bytes(parity_zip.read_bytes())
+    check("ZIP is valid before replacement", restore.preview_source(changed_zip, zip_data)["verify"]["ok"])
+    with zipfile.ZipFile(changed_zip, "w") as z:
+        for p in zip_backup.iterdir():
+            if p.name == "jst.db":
+                z.writestr("backup/" + p.name, b"changed after preview")
+            else:
+                z.write(p, "backup/" + p.name)
+    previous_tempdir = tempfile.tempdir
+    tempfile.tempdir = str(root)
+    try:
+        changed_inspection = restore.preview_source(changed_zip, zip_data)
+    finally:
+        tempfile.tempdir = previous_tempdir
+    check("changed ZIP fails preview validation", not changed_inspection["verify"]["ok"]
+          and changed_inspection["preview"] is None)
+    check("failed ZIP preview temporary extraction cleaned", not list(root.glob("restore-preview-*")))
+    try:
+        restore.stage(changed_zip, root / "zip-exec-data")
+        check("changed ZIP refused at execution", False)
+    except restore.RestoreError:
+        exec_data = root / "zip-exec-data"
+        check("changed ZIP refused at execution",
+              not (exec_data / restore.PENDING).exists()
+              and not (exec_data / restore.PENDING_TMP).exists())
 
     # --- apply success (staged via manifest.json path), catalog kept when absent ---
     nocat = root / "nocat"
