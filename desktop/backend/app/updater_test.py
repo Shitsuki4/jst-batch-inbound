@@ -4,6 +4,8 @@ import hashlib
 import io
 import json
 import os
+from pathlib import Path
+import runpy
 import shutil
 import sqlite3
 import sys
@@ -474,10 +476,40 @@ class UpgradeInstallerWiringTests(unittest.TestCase):
         for needle in ("build-upgrade-windows.ps1", "verify-upgrade-installer.ps1",
                        "release-assets/upgrade-installer/ReceivingAssistant-${{ needs.build.outputs.version }}-Upgrade-Setup.exe",
                        "收货小助手-$APP_VERSION-升级安装程序.exe", "<!-- runtime-requirements: ${requirements} -->",
-                       "tr -d '\\r' < release-assets/SHA256SUMS.txt | grep -qx",
-                       "  ReceivingAssistant-$APP_VERSION-Upgrade-Setup.exe\""):
+                       'python3 release-tools/desktop/verify-release-hashes.py release-assets "$APP_VERSION"'):
             self.assertIn(needle, wf)
         self.assertEqual(asset_names("9.9.9")["upgrade"], "ReceivingAssistant-9.9.9-Upgrade-Setup.exe")
+
+    def test_final_release_hashes(self):
+        verify = runpy.run_path(str(Path(self.ROOT, 'desktop', 'verify-release-hashes.py')))['verify']
+        version = '9.9.9'
+        names = asset_names(version)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = root / names['sums']
+            lines = []
+            paths = []
+            for kind, folder in [('portable', ''), ('installer', 'installer'),
+                                 ('deps', 'deps-installer'), ('upgrade', 'upgrade-installer')]:
+                path = root / folder / names[kind]
+                path.parent.mkdir(exist_ok=True)
+                data = kind.encode()
+                path.write_bytes(data)
+                lines.append(f'{hashlib.sha256(data).hexdigest()}  {path.name}\r\n'.encode())
+                paths.append(path)
+            manifest.write_bytes(b''.join(lines))
+            verify(root, version)
+            for path in paths:
+                with self.subTest(asset=path.name):
+                    original = path.read_bytes()
+                    path.write_bytes(original + b'!')
+                    with self.assertRaisesRegex(ValueError, path.name):
+                        verify(root, version)
+                    path.write_bytes(original)
+            for invalid in (lines[:-1], lines + [lines[-1]]):
+                manifest.write_bytes(b''.join(invalid))
+                with self.assertRaisesRegex(ValueError, names['upgrade']):
+                    verify(root, version)
 
 
 if __name__ == "__main__":

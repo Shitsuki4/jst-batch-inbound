@@ -21,7 +21,6 @@ try {
     if ($signStart -lt 0 -or $releaseStart -le $signStart) { throw 'Signing job boundaries were not found in the workflow' }
     $beforeSign = $workflow.Substring(0, $signStart)
     $signJob = $workflow.Substring($signStart, $releaseStart - $signStart)
-    $releaseJob = $workflow.Substring($releaseStart)
     if ($beforeSign -match 'secrets\.WINDOWS_SIGNING_PFX_(BASE64|PASSWORD)') {
         throw 'Signing secrets are referenced outside the isolated signing job'
     }
@@ -43,13 +42,6 @@ try {
     }
     if ($signJob -notmatch '(?m)^        env:\r?\n          WINDOWS_SIGNING_PFX_PASSWORD:') {
         throw 'PFX password is not step-scoped'
-    }
-    foreach ($marker in @(
-        'verify_sha256_entry "ReceivingAssistant-Deps-$APP_VERSION-Setup.exe"',
-        'verify_sha256_entry "ReceivingAssistant-$APP_VERSION-Offline-Setup.exe"',
-        'verify_sha256_entry "ReceivingAssistant-$APP_VERSION-Upgrade-Setup.exe"'
-    )) {
-        if (-not $releaseJob.Contains($marker)) { throw "Final release hash verification missing: $marker" }
     }
     Write-Host 'PASS: workflow gates signing and scopes credentials to signing steps'
 

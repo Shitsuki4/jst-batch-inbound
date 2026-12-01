@@ -518,6 +518,7 @@ jobs:
     needs: [build, sign]
     if: >-
       always() &&
+      needs.build.result == 'success' &&
       needs.build.outputs.release_tag != '' &&
       (needs.sign.result == 'success' || needs.sign.result == 'skipped')
     runs-on: ubuntu-latest
@@ -569,16 +570,19 @@ jobs:
           rm -rf release-assets
           mv release-assets-signed release-assets
 
-      - name: List release assets
+      - name: Checkout release verifier
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: release-tools
+          sparse-checkout: desktop/verify-release-hashes.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Verify release assets
         shell: bash
         run: |
           set -euo pipefail
-          ls -lR release-assets
-          test -f "release-assets/jst-batch-inbound-desktop-$APP_VERSION-win-x64.zip"
-          test -f "release-assets/SHA256SUMS.txt"
-          test -f "release-assets/installer/ReceivingAssistant-$APP_VERSION-Offline-Setup.exe"
-          test -f "release-assets/deps-installer/ReceivingAssistant-Deps-$APP_VERSION-Setup.exe"
-          test -f "release-assets/upgrade-installer/ReceivingAssistant-$APP_VERSION-Upgrade-Setup.exe"
+          python3 release-tools/desktop/verify-release-hashes.py release-assets "$APP_VERSION"
           test -f "release-assets/runtime-requirements.json"
           if [[ "${{ needs.sign.result }}" == "success" ]]; then
             test -f "release-assets/release-signing-report.json"
@@ -587,22 +591,6 @@ jobs:
           else
             echo "Protected release signing is disabled; using the existing unsigned release path."
           fi
-          # Recheck the transferred release files against the final manifest, including signed installer bytes.
-          sums=$(tr -d '\r' < release-assets/SHA256SUMS.txt)
-          verify_sha256_entry() {
-            local name="$1" path="$2" expected actual
-            expected=$(printf '%s\n' "$sums" | awk -v name="$name" '$2 == name { count++; hash=$1 } END { if (count != 1) exit 1; print hash }') || {
-              echo "Expected exactly one SHA256 entry for $name" >&2
-              return 1
-            }
-            [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || { echo "Invalid SHA256 entry for $name" >&2; return 1; }
-            actual=$(sha256sum "$path" | awk '{print $1}')
-            [[ "$actual" == "$expected" ]] || { echo "Final SHA256 mismatch for $name" >&2; return 1; }
-          }
-          verify_sha256_entry "jst-batch-inbound-desktop-$APP_VERSION-win-x64.zip" "release-assets/jst-batch-inbound-desktop-$APP_VERSION-win-x64.zip"
-          verify_sha256_entry "ReceivingAssistant-$APP_VERSION-Offline-Setup.exe" "release-assets/installer/ReceivingAssistant-$APP_VERSION-Offline-Setup.exe"
-          verify_sha256_entry "ReceivingAssistant-Deps-$APP_VERSION-Setup.exe" "release-assets/deps-installer/ReceivingAssistant-Deps-$APP_VERSION-Setup.exe"
-          verify_sha256_entry "ReceivingAssistant-$APP_VERSION-Upgrade-Setup.exe" "release-assets/upgrade-installer/ReceivingAssistant-$APP_VERSION-Upgrade-Setup.exe"
 
       - name: Publish tagged release
         if: needs.build.outputs.release_mode == 'publish'
