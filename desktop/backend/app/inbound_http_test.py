@@ -120,6 +120,23 @@ class HTTPTests(unittest.TestCase):
         self.assertTrue(r['ok'], r)
         self.assertEqual(self.f.server.JST.creates, 1)
 
+    def test_http_remote_check_failure_blocks_before_create_and_can_retry(self):
+        body = self.payload()
+        self.f.server.JST.list_error = True
+        result = self.f.call('/api/inbound/create', body)
+        self.assertFalse(result['ok'], result)
+        self.assertIn('跨电脑查重不可用', result['msg'])
+        self.assertIn('重新核对后重试', result['msg'])
+        self.assertEqual(self.f.server.JST.creates, 0)
+        preview = self.f.call('/api/inbound/preview?sid=%s&wh_id=1' % self.f.sid)
+        self.assertTrue(preview['ok'], preview)
+        self.assertEqual(preview['jobs'], [])
+        self.assertEqual(preview['fingerprint'], body['fingerprint'])
+        self.f.server.JST.list_error = False
+        result = self.f.call('/api/inbound/create', body)
+        self.assertTrue(result['ok'], result)
+        self.assertEqual(self.f.server.JST.creates, 1)
+
     def test_closed_receipt_can_generate_and_get_assets(self):
         self.f.server.STORE.close_session(self.f.sid)
         self.assertTrue(self.f.call('/api/inbound/create', self.payload())['ok'])

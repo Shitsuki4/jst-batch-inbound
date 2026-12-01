@@ -132,6 +132,9 @@ def checked_allocations(rows, items, allocations):
 class PurchaseInAPI:
     """只使用随项目提供、已记录参数的 WebForms 接口。"""
     ROOT = "https://www.erp321.com/app/scm/purchaseIn/"
+    INBOUND_PAGE_SIZE = 25
+    # 接口没有可靠的总数时仍要有保护边界；201 张单据需要读到第 9 页。
+    INBOUND_MAX_PAGES = 100
 
     def __init__(self, client, owner, auth):
         self.client = client
@@ -183,11 +186,20 @@ class PurchaseInAPI:
     LIVE_STATUSES = ("待入库", "已入库")
     REMARK_TAG = "物流单号:"
 
-    def po_inbounds(self, po_id, max_pages=8):
+    def po_inbounds(self, po_id, max_pages=None):
         """该采购单在聚水潭里的采购入库单（主仓和各附属仓），只读。
 
-        分批到货时用来核对：别的电脑是否已为同一物流单号开过单，以及还没确认的入库草稿。"""
+        分批到货时用来核对：别的电脑是否已为同一物流单号开过单，以及还没确认的入库草稿。
+
+        这个接口没有可依赖的总数，必须一直读到短页、空页或明确的 IsLast。分页
+        返回异常、同一仓库跨页重复，或读满保护上限都按不完整处理，不能把不完整
+        的结果当成“没有重复”。主仓和附属仓分别去重，保留跨仓查询语义。"""
         po_id = text(po_id)
+        if max_pages is None:
+            max_pages = self.INBOUND_MAX_PAGES
+        if (isinstance(max_pages, bool) or not isinstance(max_pages, int) or
+                max_pages < 1):
+            raise InboundError("入库单分页保护上限无效，跨电脑核对不完整，请重新核对")
         out, seen = [], set()
 
         def scan(wh_id=""):
@@ -196,22 +208,51 @@ class PurchaseInAPI:
             if wh_id:
                 filters.append({"k": "wh_id", "v": wh_id, "c": "="})
                 fields["wh_id"] = wh_id
+            page_seen = set()
             for page in range(1, max_pages + 1):
-                result = self.client.callback(self.list_url, "LoadDataToJSON",
-                    [str(page), json_text(filters), "{}"], fields=fields, page_size=25)
-                if not isinstance(result, dict) or not isinstance(result.get("datas", []), list):
-                    raise InboundError("入库单列表响应异常，不能核对同一采购单的其他入库单")
-                rows = result.get("datas") or []
+                try:
+                    result = self.client.callback(self.list_url, "LoadDataToJSON",
+                        [str(page), json_text(filters), "{}"], fields=fields, page_size=self.INBOUND_PAGE_SIZE)
+                except Exception as e:
+                    raise InboundError("入库单列表第 %s 页查询失败，跨电脑核对不完整，请重新核对：%s" % (page, e)) from e
+                if not isinstance(result, dict) or "datas" not in result or not isinstance(result["datas"], list):
+                    raise InboundError("入库单列表响应结构异常，跨电脑核对不完整，请重新核对")
+                rows = result["datas"]
+                if len(rows) > self.INBOUND_PAGE_SIZE or any(not isinstance(r, dict) for r in rows):
+                    raise InboundError("入库单列表分页行格式异常，跨电脑核对不完整，请重新核对")
+                page_ids = []
                 for r in rows:
                     io = text(r.get("io_id"))
-                    if io and io not in seen and text(r.get("o_id")) == po_id:
+                    if not io or io in page_ids:
+                        raise InboundError("入库单列表分页出现空或重复单号，跨电脑核对不完整，请重新核对")
+                    page_ids.append(io)
+                if set(page_ids) & page_seen:
+                    raise InboundError("入库单列表返回重复页，跨电脑核对不完整，请重新核对")
+                page_seen.update(page_ids)
+                for r in rows:
+                    io = text(r.get("io_id"))
+                    if io not in seen and text(r.get("o_id")) == po_id:
                         seen.add(io)
                         out.append(r)
-                if len(rows) < 25:
+                dp = result.get("dp")
+                if dp is not None and not isinstance(dp, dict):
+                    raise InboundError("入库单列表分页信息异常，跨电脑核对不完整，请重新核对")
+                is_last = dp.get("IsLast") if isinstance(dp, dict) else None
+                if is_last is not None and not isinstance(is_last, bool):
+                    raise InboundError("入库单列表分页结束标记异常，跨电脑核对不完整，请重新核对")
+                if is_last is True or (is_last is None and len(rows) < self.INBOUND_PAGE_SIZE):
                     break
+                if is_last is False and len(rows) < self.INBOUND_PAGE_SIZE:
+                    raise InboundError("入库单列表分页提前结束，跨电脑核对不完整，请重新核对")
+            else:
+                raise InboundError("入库单列表超过安全分页保护上限，跨电脑核对不完整，请重新核对")
 
         scan()
-        for wh in self.warehouses():
+        try:
+            warehouses = self.warehouses()
+        except Exception as e:
+            raise InboundError("附属仓查询失败，跨电脑核对不完整，请重新核对：%s" % e) from e
+        for wh in warehouses:
             scan(wh["id"])
         return out
 
@@ -251,18 +292,21 @@ class PurchaseInAPI:
     def draft_qty(self, po_id):
         """聚水潭里该采购单还没确认（待入库）的入库草稿，按商品编码合计数量。"""
         totals = {}
-        for r in self.po_inbounds(po_id):
-            if text(r.get("status")) != "待入库":
-                continue
-            for d in self.details(text(r.get("io_id"))):
-                sku = text(d.get("sku_id"))
-                if not sku:
+        try:
+            for r in self.po_inbounds(po_id):
+                if text(r.get("status")) != "待入库":
                     continue
-                try:
-                    q = quantity(d.get("qty"))
-                except InboundError:
-                    raise InboundError("入库草稿 %s 的数量无法识别" % text(r.get("io_id")))
-                totals[sku] = totals.get(sku, Decimal(0)) + q
+                for d in self.details(text(r.get("io_id"))):
+                    sku = text(d.get("sku_id"))
+                    if not sku:
+                        continue
+                    try:
+                        q = quantity(d.get("qty"))
+                    except InboundError:
+                        raise InboundError("入库草稿 %s 的数量无法识别" % text(r.get("io_id")))
+                    totals[sku] = totals.get(sku, Decimal(0)) + q
+        except Exception as e:
+            raise InboundError("待入库草稿汇总不完整，不能可靠扣减应收，请重新核对后重试：%s" % e) from e
         return totals
 
     def tag_remark(self, io_id, tracking_nos, sid=None):
@@ -680,15 +724,13 @@ class InboundService:
         api.validate_products(snapshot)
         # 分批到货、两台电脑各收一批时，本地账本互相看不到。开单前到聚水潭核对：
         # 同一采购单下已有备注里写着同一物流单号、仍有效的入库单，就是别的电脑开过了，不能再开。
-        notes = []
         tracking = [b["tracking_no"] for b in snapshot["batches"] if text(b.get("tracking_no"))]
         if tracking:
             own = {text(j.get("io_id")) for j in preview["jobs"] if text(j.get("io_id"))}
             try:
                 hits = api.tracking_conflicts(snapshot["po_id"], tracking, exclude=own)
             except Exception as e:
-                hits = None
-                notes.append("未能到聚水潭核对其他电脑是否已为这些物流单号开过入库单（%s），请人工确认没有重复入库" % e)
+                raise InboundError("跨电脑查重不可用，已阻止创建；请重新核对后重试。原因：%s" % e) from e
             if hits:
                 raise InboundError("[E-INB-2010] 聚水潭里已有入库单登记了同一物流单号，可能是另一台电脑开的，未重复开单：" +
                                    "；".join("%s → 入库单 %s（%s）" % h for h in hits) +
@@ -708,8 +750,6 @@ class InboundService:
             self.store.update_inbound(job_id, "unknown", error=str(e))
             raise InboundError("创建结果待核实，已禁止重复开单。请在聚水潭按采购单核查，找到单号后关联原单。原因：" + str(e))
         job = self._resume(job_id)
-        if notes:
-            job = dict(job, notes=notes + list(job.get("notes") or []))
         return job
 
     def resume(self, job_id, bind_io_id=""):
