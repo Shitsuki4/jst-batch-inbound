@@ -1821,7 +1821,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/inbound/preview":
             try:
                 with state_lock:
-                    return self._ok(**INBOUND.preview(int(q.get("sid") or 0), q.get("wh_id"), mode=q.get("mode")))
+                    return self._ok(**INBOUND.preview(int(q.get("sid") or 0), q.get("wh_id"), mode=q.get("mode"),
+                                                      allocation=q.get("allocation") == "1"))
             except Exception as e:
                 return self._fail(str(e))
 
@@ -2244,6 +2245,18 @@ class Handler(BaseHTTPRequestHandler):
             if action == 'resolve' and not result.get('candidates'):
                 result['hint'] = '当前货主 / 分仓商品库未匹配到此编码。请核对货主、分仓和条码；在设置中同步该货主商品库，或明确开启缺码实时查询。未登记任何数量。'
             return self._ok(**result)
+        except Exception as e:
+            return self._fail(str(e))
+
+    def _post_api_inbound_allocation(self):
+        b = self._body()
+        try:
+            if not str(b.get("wh_id") or "").strip():
+                raise ValueError("请先选择入库仓库并重新预览")
+            draft = INBOUND.save_allocation(int(b.get("sid") or 0), str(b.get("fingerprint") or ""),
+                b.get("allocations"), str(b["wh_id"]), mode=b.get("mode"),
+                expected_draft=b.get("expected_draft", ""))
+            return self._ok(draft=draft, msg="本地分配草稿已保存并回读核对，尚未写入 ERP。")
         except Exception as e:
             return self._fail(str(e))
 

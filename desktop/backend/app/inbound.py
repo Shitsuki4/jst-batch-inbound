@@ -47,6 +47,89 @@ def json_text(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
+SPLIT_PROTOCOL_BLOCK = ("同 SKU 多采购行的 ERP 按行添加、成本继承及草稿回读协议尚未验证，"
+                        "仅可保存本地分配草稿，已停止 ERP 写入；请在聚水潭人工处理原采购明细。")
+
+
+def allocation_quantity(value):
+    # 限定有效位，确保默认 Decimal 精度下合计和相减均不发生舍入。
+    if isinstance(value, bool) or len(text(value)) > 80:
+        raise InboundError("分配数量无效")
+    q = quantity(value)
+    if q > Decimal("1000000000") or q.as_tuple().exponent < -12:
+        raise InboundError("分配数量须不超过10亿且最多12位小数")
+    return q
+
+
+def purchase_split_rows(rows, skus):
+    """只读快照。不把行号当 poi_id，不把某个原始价格字段猜作成本。"""
+    if not isinstance(rows, list) or any(not isinstance(r, dict) for r in rows):
+        raise InboundError("采购明细响应异常，不能核对分配快照")
+    counts, ids = {}, {}
+    for r in rows:
+        sku, pid = text(r.get("sku_id")), text(r.get("poi_id"))
+        counts[sku] = counts.get(sku, 0) + 1
+        if pid:
+            ids[pid] = ids.get(pid, 0) + 1
+    out = []
+    for r in rows:
+        sku, pid = text(r.get("sku_id")), text(r.get("poi_id"))
+        if sku not in skus or counts[sku] < 2:
+            continue
+        problems = []
+        if not pid or ids.get(pid) != 1:
+            problems.append("缺少唯一稳定采购明细标识 poi_id")
+        ordered = received = available = None
+        try:
+            ordered, received = allocation_quantity(r.get("qty")), allocation_quantity(r.get("in_qty"))
+            if received > ordered:
+                raise InboundError("invalid balance")
+            available = str(ordered - received)
+        except InboundError:
+            problems.append("采购数量或已入库数量缺失/无效，不能推算可分配上限")
+        # 展示实际返回的字段名和原值；这些字段的成本/含税语义尚无协议证据。
+        prices = {k: v for k, v in r.items() if re.search(r"(?:price|cost)$", k, re.I)}
+        try:
+            if not prices or any(isinstance(v, bool) for v in prices.values()):
+                raise InboundError("missing price")
+            for v in prices.values():
+                quantity(v)
+        except InboundError:
+            problems.append("缺少有效的原始价格字段，不能保存成本校验快照")
+        out.append({"sku_id": sku, "poi_id": pid,
+                    "ordered_qty": str(ordered) if ordered is not None else None,
+                    "received_qty": str(received) if received is not None else None,
+                    "available_qty": available, "price_fields": prices,
+                    "source_digest": hashlib.sha256(json_text(r).encode("utf-8")).hexdigest(),
+                    "problems": problems})
+    return sorted(out, key=lambda r: (r["sku_id"], r["poi_id"], r["source_digest"]))
+
+
+def checked_allocations(rows, items, allocations):
+    """按稳定 ID 校验全部采购行，包括明确分配为零的行；Decimal 精确合计。"""
+    if not rows or any(r["problems"] for r in rows):
+        raise InboundError("采购明细标识、成本字段或数量无法核验，不能保存分配草稿")
+    if not isinstance(allocations, list) or len(allocations) != len(rows):
+        raise InboundError("请逐行填写分配数量，未分配的采购行也须明确填写 0")
+    by_id, totals, result = {r["poi_id"]: r for r in rows}, {}, {}
+    for a in allocations:
+        if not isinstance(a, dict):
+            raise InboundError("分配明细格式无效")
+        pid = text(a.get("poi_id"))
+        if pid not in by_id or pid in result or text(a.get("sku_id")) != by_id[pid]["sku_id"]:
+            raise InboundError("分配包含重复/未知采购明细标识，或商品与采购行不符")
+        q = allocation_quantity(a.get("qty"))
+        if q > quantity(by_id[pid]["available_qty"]):
+            raise InboundError("采购明细 %s 分配数量超过采购未入库数量上限" % pid)
+        sku = by_id[pid]["sku_id"]
+        totals[sku] = totals.get(sku, Decimal(0)) + q
+        result[pid] = {"poi_id": pid, "sku_id": sku, "qty": str(q.normalize()) if q else "0"}
+    desired = {p["sku_id"]: quantity(p["qty"]) for p in items if p["sku_id"] in totals}
+    if totals != desired:
+        raise InboundError("同 SKU 各采购行分配合计必须等于本次实收")
+    return [result[pid] for pid in sorted(result)]
+
+
 class PurchaseInAPI:
     """只使用随项目提供、已记录参数的 WebForms 接口。"""
     ROOT = "https://www.erp321.com/app/scm/purchaseIn/"
@@ -240,6 +323,9 @@ class PurchaseInAPI:
             raise InboundError("以下商品编码在当前货主的商品资料中不存在，不能生成或加入入库单：%s。请先在聚水潭建立商品资料，或更正/移除收货编码后重新预览；采购单外商品也必须有商品资料，关闭采购明细校验不能跳过此检查。" % "、".join(missing))
 
     def fill(self, io_id, snapshot):
+        if snapshot.get("purchase_lines"):
+            # 不允许重试/已入库分支仅按 SKU 合计相等就把分配单标记完成。
+            raise InboundError(SPLIT_PROTOCOL_BLOCK)
         row = self.row(io_id)
         self.check_source(row, snapshot)
         self.validate_products(snapshot)
@@ -389,7 +475,7 @@ class InboundService:
         head = tuple(s.get(k) for k in ("po_id", "owner_co_id", "auth_co_id", "items_json", "state"))
         return hashlib.sha256(json_text([head, lines, batches, jobs]).encode("utf-8")).hexdigest()
 
-    def preview(self, sid, wh_id=None, *, validate_override=None, mode=None):
+    def preview(self, sid, wh_id=None, *, validate_override=None, mode=None, allocation=False):
         session = self.store.get_session(sid)
         if not session:
             raise InboundError("找不到该收货批次")
@@ -398,10 +484,11 @@ class InboundService:
             raise InboundError("请选择有效的入库方式")
         if mode is not None:
             validate_purchase = mode == "purchase_only"
-        plan = {}
+        plan, plan_counts = {}, {}
         for p in json.loads(session.get("items_json") or "[]"):
             sku = text(p.get("sku_id"))
             plan[sku] = plan.get(sku, Decimal(0)) + quantity(p.get("qty", 0))
+            plan_counts[sku] = plan_counts.get(sku, 0) + 1
         items, batches, warnings, excluded = {}, [], [], []
         for batch in self.store.batches(sid):
             lines = self.store.batch_lines(batch["id"])
@@ -448,6 +535,11 @@ class InboundService:
                     "validate_purchase_details": validate_purchase}
         if mode is not None:
             snapshot.update(mode=mode, excluded_items=excluded)
+        # 已实际发现的多采购行不能通过换方式或重启应用绕回按 SKU 写入路径。
+        split_requested = products and (allocation or self.store.get_kv("inbound_split_observed:%s" % sid) == "1"
+                                        or any(plan_counts.get(p["sku_id"], 0) > 1 for p in products))
+        if split_requested:
+            token = self.local_token(sid)
         if wh_id is not None:
             api = self.context(snapshot)
             options = api.warehouses()
@@ -455,16 +547,76 @@ class InboundService:
             if not chosen or sum(w["name"] == chosen["name"] for w in options) != 1:
                 raise InboundError("请选择原货主／仓库公司下有效的入库仓库")
             snapshot["warehouse"] = chosen
+        split = []
+        if split_requested:
+            api = self.context(snapshot)
+            detail = self.client.fetch_detail(snapshot["po_id"], api.context["owner_co_id"], api.context["authorize_co_id"])
+            if not isinstance(detail, dict):
+                raise InboundError("采购明细响应异常，不能核对分配快照")
+            split = purchase_split_rows(detail.get("datas"), {p["sku_id"] for p in products})
+            if self.local_token(sid) != token:
+                raise InboundError("读取采购明细期间实收已变化，请重新预览")
+            if split:
+                self.store.set_kv("inbound_split_observed:%s" % sid, "1")
+                snapshot["purchase_lines"] = split
+                warnings.append(SPLIT_PROTOCOL_BLOCK)
         fingerprint = hashlib.sha256(json_text(snapshot).encode("utf-8")).hexdigest()
         jobs = []
         for j in self.store.inbound_jobs(sid):
             saved = json.loads(j["snapshot_json"])
             jobs.append(dict(j, warehouse=saved.get("warehouse"),
                              validate_purchase_details=saved.get("validate_purchase_details", True)))
-        return {"snapshot": snapshot, "fingerprint": fingerprint,
+        result = {"snapshot": snapshot, "fingerprint": fingerprint,
                 "total_qty": str(sum((quantity(p["qty"]) for p in products), Decimal(0))),
                 "warnings": warnings, "jobs": jobs,
                 "excluded_qty": str(sum((quantity(p["qty"]) for p in excluded), Decimal(0)))}
+        if split:
+            draft = self._allocation_draft(sid)
+            current = bool(draft and draft.get("fingerprint") == fingerprint)
+            result["allocation"] = {"write_supported": False, "reason": SPLIT_PROTOCOL_BLOCK,
+                "draft_status": "current" if current else ("stale" if draft else "none"),
+                "draft_revision": draft.get("revision", "") if draft else "",
+                "allocations": draft.get("allocations", []) if current else []}
+        return result
+
+    def _allocation_draft(self, sid):
+        raw = self.store.get_kv("inbound_allocation:%s" % sid)
+        if not raw:
+            return None
+        try:
+            draft = json.loads(raw)
+            if not isinstance(draft, dict):
+                raise ValueError()
+            revision = draft.pop("revision")
+            if draft.get("version") != 1 or hashlib.sha256(json_text(draft).encode("utf-8")).hexdigest() != revision:
+                raise ValueError()
+            return dict(draft, revision=revision)
+        except (TypeError, ValueError, KeyError):
+            raise InboundError("本地分配草稿校验失败，请先核查本地数据，未写入 ERP")
+
+    def save_allocation(self, sid, fingerprint, allocations, wh_id=None, *, mode=None, expected_draft=""):
+        with keyed(self._key(sid)):
+            token = self.local_token(sid)
+            preview = self.preview(sid, wh_id, mode=mode, allocation=True)
+            if not fingerprint or fingerprint != preview["fingerprint"] or self.local_token(sid) != token:
+                raise InboundError("采购行标识、成本、数量、实收或仓库已变化，请重新预览后分配")
+            if any(j["status"] not in ("complete", "rejected") for j in preview["jobs"]):
+                raise InboundError("尚有未完成入库记录，请先核查原单")
+            values = checked_allocations(preview["snapshot"].get("purchase_lines", []),
+                                         preview["snapshot"]["items"], allocations)
+            draft = {"version": 1, "fingerprint": fingerprint, "allocations": values,
+                     "snapshot": preview["snapshot"]}
+            draft["revision"] = hashlib.sha256(json_text(draft).encode("utf-8")).hexdigest()
+            old = self._allocation_draft(sid)
+            if old and old["revision"] == draft["revision"]:
+                return draft  # 相同快照及分配的重试无副作用。
+            if (old["revision"] if old else "") != expected_draft:
+                raise InboundError("分配草稿已被其他操作修改，请重新读取后分配")
+            self.store.set_kv("inbound_allocation:%s" % sid, json_text(draft))
+            saved = self._allocation_draft(sid)
+            if saved != draft:
+                raise InboundError("本地分配草稿回读不一致，请重新核查，未写入 ERP")
+            return saved
 
     def context(self, snapshot):
         if not self.client.uid or not self.client.coid:
@@ -507,6 +659,8 @@ class InboundService:
             raise InboundError("实收明细、仓库或入库方式已变化，请重新预览并确认")
         if any(j["status"] not in ("complete", "rejected") for j in preview["jobs"]):
             raise InboundError("该收货批次尚有未完成的入库记录，请先核对/继续原单")
+        if snapshot.get("purchase_lines"):
+            raise InboundError(SPLIT_PROTOCOL_BLOCK)
         api = self.context(snapshot)
         # 开关固定在确认快照中，原单续作不受后续设置变化影响。
         if snapshot.get("validate_purchase_details", True) or snapshot.get("purchase_watch_permission"):
@@ -580,6 +734,8 @@ class InboundService:
                 raise InboundError("该记录已关联入库单，不能更换单号")
             if not bind_io_id.isdigit():
                 raise InboundError("请输入有效的聚水潭入库单号")
+            if snapshot.get("purchase_lines"):
+                raise InboundError(SPLIT_PROTOCOL_BLOCK)
             row = api.row(bind_io_id)
             api.check_source(row, snapshot)
             rows = api.details(bind_io_id)

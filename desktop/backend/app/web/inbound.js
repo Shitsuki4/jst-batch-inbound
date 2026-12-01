@@ -5,7 +5,7 @@
   dialog.className = 'inbound-dialog';
   dialog.setAttribute('aria-label', '按实收生成入库单');
   document.body.appendChild(dialog);
-  var sid = 0, busy = false, selectedWh = '', options = null, mode = '';
+  var sid = 0, busy = false, selectedWh = '', options = null, mode = '', readAllocation = false;
   function esc(v) { return String(v == null ? '' : v).replace(/[&<>"']/g, function (c) {
     return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
   }); }
@@ -41,7 +41,7 @@
       + '<button type="button" class="inbound-mode-card" data-mode="all_received"><span class="mode-icon">02</span><strong>全部实收编码</strong><span>按实收生成入库单，采购单没有的编码也加入。</span><small>编码仍须存在于当前货主的商品资料中。</small><b>选择此方式 →</b></button></div>'
       + '<p class="inbound-safe">只生成「待入库」草稿，不自动确认库存；两种方式都不会修改采购单、价格或供应商。</p>';
     dialog.querySelectorAll('[data-mode]').forEach(function (el) {
-      el.onclick = function () { mode = el.dataset.mode; selectedWh = ''; load(); };
+      el.onclick = function () { mode = el.dataset.mode; selectedWh = ''; readAllocation = false; load(); };
     });
   }
   function load(note, error) {
@@ -50,7 +50,8 @@
     return request('/api/inbound/options?sid=' + sid).then(function (o) {
       options = o;
       if (!o.ok) selectedWh = '';
-      return request('/api/inbound/preview?sid=' + sid + '&mode=' + encodeURIComponent(mode) + (selectedWh ? '&wh_id=' + encodeURIComponent(selectedWh) : ''));
+      return request('/api/inbound/preview?sid=' + sid + '&mode=' + encodeURIComponent(mode)
+        + (readAllocation ? '&allocation=1' : '') + (selectedWh ? '&wh_id=' + encodeURIComponent(selectedWh) : ''));
     }).then(function (r) {
       setBusy(false);
       if (!r.ok) { dialog.querySelector('.inbound-content').textContent = ''; message(r.msg, true); return; }
@@ -88,7 +89,29 @@
         + snap.items.map(function (p) { return '<tr><td>' + esc(p.sku_id)
           + (p.outside_purchase ? '<br><span class="chip">采购单外商品 · 添加商品</span>' : '') + '</td><td>' + esc(p.name)
           + '</td><td>' + esc(p.qty) + '</td></tr>'; }).join('') + '</tbody></table></div>';
-      if (!unresolved && snap.warehouse) h += '<button class="btn btn-primary inbound-create">确认按以上实收生成待入库单</button>';
+      h += '<button class="btn btn-ghost inbound-read-allocation">读取最新采购行／人工分配</button>';
+      if (r.allocation) {
+        var allocation = r.allocation, rows = snap.purchase_lines || [];
+        h += '<h3>同 SKU 采购行人工分配（本地草稿）</h3>'
+          + '<p class="inbound-warning">' + esc(allocation.reason) + '</p>'
+          + '<p class="hint">价格按 ERP 实际返回的字段名展示，成本及含税语义尚待验证。可分配上限为采购数量减已入库数量，未扣除其他待入库草稿，不能视为最终可收保证。逐行填写，未分配行须填 0。</p>'
+          + (allocation.draft_status === 'current' ? '<p class="inbound-note">已回读当前本地分配草稿，尚未写入 ERP。</p>' : '')
+          + (allocation.draft_status === 'stale' ? '<p class="inbound-warning">旧分配草稿已过期：采购行、成本、数量、实收、仓库或入库方式发生变化。请重新填写并保存。</p>' : '')
+          + '<div class="inbound-table"><table class="tbl"><thead><tr><th>商品编码</th><th>采购明细 poi_id</th><th>ERP 原始价格字段</th><th>采购数量／已入库</th><th>可分配上限</th><th>本次分配</th></tr></thead><tbody>'
+          + rows.map(function (p, i) {
+            var saved = (allocation.allocations || []).find(function (a) { return a.poi_id === p.poi_id && a.sku_id === p.sku_id; });
+            return '<tr><td>' + esc(p.sku_id) + '</td><td>' + esc(p.poi_id || '缺失') + '</td><td>'
+              + esc(Object.keys(p.price_fields).map(function (k) { return k + ': ' + p.price_fields[k]; }).join('；') || '未返回可核验价格')
+              + '</td><td>' + esc(p.ordered_qty == null ? '未知' : p.ordered_qty) + '／' + esc(p.received_qty == null ? '未知' : p.received_qty)
+              + '</td><td>' + esc(p.available_qty == null ? '未知' : p.available_qty)
+              + (p.problems.length ? '<br><span class="inbound-warning">' + p.problems.map(esc).join('；') + '</span>' : '')
+              + '</td><td><input class="input inbound-allocation-qty" data-row="' + i + '" inputmode="decimal" maxlength="80" aria-label="'
+              + esc(p.sku_id + ' 采购明细 ' + p.poi_id + ' 本次分配') + '" value="' + esc(saved ? saved.qty : '') + '" placeholder="含零行须明确填写"></td></tr>';
+          }).join('') + '</tbody></table></div>';
+        if (!unresolved && snap.warehouse && !rows.some(function (p) { return p.problems.length; })) {
+          h += '<button class="btn btn-primary inbound-save-allocation">保存并回读本地分配草稿</button>';
+        }
+      } else if (!unresolved && snap.warehouse) h += '<button class="btn btn-primary inbound-create">确认按以上实收生成待入库单</button>';
     } else h += '<p class="empty">暂无可生成的新实收；已生成记录见下方。</p>';
     if (unresolved) h += '<p class="inbound-warning">有尚未核对完成的记录，必须先处理原单，不能再次开单。</p>';
     if (jobs.length) h += '<h3>入库生成记录</h3>' + jobs.map(function (j) {
@@ -107,6 +130,19 @@
     dialog.querySelector('.inbound-change-mode').onclick = chooseMode;
     var select = dialog.querySelector('.inbound-warehouse');
     if (select) select.onchange = function () { selectedWh = select.value; load(); };
+    var read = dialog.querySelector('.inbound-read-allocation');
+    if (read) read.onclick = function () { readAllocation = true; load(); };
+    var save = dialog.querySelector('.inbound-save-allocation');
+    if (save) save.onclick = function () {
+      var values = Array.prototype.map.call(dialog.querySelectorAll('.inbound-allocation-qty'), function (el) {
+        var row = snap.purchase_lines[+el.dataset.row];
+        return { poi_id: row.poi_id, sku_id: row.sku_id, qty: el.value.trim() };
+      });
+      readAllocation = true;
+      submit('/api/inbound/allocation', { sid: sid, wh_id: snap.warehouse.id, mode: mode,
+        fingerprint: r.fingerprint, expected_draft: r.allocation.draft_revision, allocations: values },
+        '正在校验并回读本地分配草稿…');
+    };
     var create = dialog.querySelector('.inbound-create');
     if (create) create.onclick = function () {
       submit('/api/inbound/create', { sid: sid, wh_id: snap.warehouse.id, fingerprint: r.fingerprint, mode: mode, confirmed: true });
@@ -122,23 +158,24 @@
       };
     });
   }
-  function submit(url, body) {
+  function submit(url, body, progress) {
     if (busy) return;
     setBusy(true);
-    message('正在生成/核对原入库单，请勿关闭程序或重复操作…', false);
+    message(progress || '正在生成/核对原入库单，请勿关闭程序或重复操作…', false);
     request(url, body).then(function (r) {
       setBusy(false);
       document.dispatchEvent(new CustomEvent('inbound-updated'));
       return load(r.msg || '操作完成', !r.ok);
     }).catch(function () {
       setBusy(false);
-      load('请求中断，结果可能已写入。请先查看下方原单记录，不要另建入库单。', true);
+      load(url === '/api/inbound/allocation' ? '请求中断，请回读本地分配草稿核对保存结果；尚未写入 ERP。'
+        : '请求中断，结果可能已写入。请先查看下方原单记录，不要另建入库单。', true);
     });
   }
   window.openInbound = function (sessionId) {
     if (busy) return;
     sid = +sessionId;
-    selectedWh = ''; options = null; mode = '';
+    selectedWh = ''; options = null; mode = ''; readAllocation = false;
     if (!dialog.open) dialog.showModal();
     chooseMode();
   };
