@@ -80,7 +80,7 @@ class ReconcileTests(unittest.TestCase):
         from operations import Operations
         _, job = self.unknown()
         self.rec.close(self.sid, job['id'], evidence(self.prepare(job)))
-        ops = Operations(self.st, self.jst, SimpleNamespace(history=lambda: []))
+        ops = Operations(self.st, self.jst, SimpleNamespace(history=lambda review=False: []))
         row = ops.rows()[0]
         self.assertEqual(row['status'], 'closed_no_order')
         self.assertIn('TEST-001', row['detail'])
