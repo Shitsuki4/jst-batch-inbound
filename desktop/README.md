@@ -61,6 +61,29 @@ powershell -ExecutionPolicy Bypass -File desktop/build-windows.ps1 -SkipTests -R
 `-RunSynthetic` 需要 `SYNTH_FFMPEG`、`SYNTH_FFPROBE`，或 PATH 中可用的
 `ffmpeg.exe`、`ffprobe.exe`。该测试使用 lavfi 合成画面，不访问真实摄像头。
 
+### 现场设备发版验收与随包版本
+
+候选版本的设备验收从 [现场设备发版验收记录模板](installer/docs/现场设备发版验收记录.md) 进入。
+便携包、离线完整包和升级包都会携带生成后的模板，随包 `先读我.html` 和 `使用说明.md` 均有入口。
+每个候选包及设备 / 驱动组合复制一份，记录版本、包名与 SHA256、型号、相机跨两次切段的时间码、
+扫码枪连扫的初始与最终实收、PDA 重连前后的请求号和状态及最终件数。模板默认“未执行”，现场人员填写并附证据后才形成实测记录。
+
+四个构建脚本的默认版本由 `src/Receiving.Native.csproj` 的 `<Version>` 读取；
+显式 `-Version` 与项目不一致会在组装前报错。`package-docs.ps1` 用该版本生成首页、使用说明、
+验收模板、运行依赖说明及文件名示例，保留源码模板不变；生成后回读校验，便携包验收还会独立复核文档与 `BUILD-INFO.txt`。
+离线和升级构建会先核对输入便携包的文档及版本，避免把旧包标成新版本。
+
+只预览随包文档或验证现有 payload，无需安装、不启动业务服务：
+
+```powershell
+# 输出到仓库内的专用构建目录；不安装、不连接 ERP
+powershell -ExecutionPolicy Bypass -File desktop/package-docs.ps1 -OutputRoot desktop/build/docs-preview -PackageKind Portable
+# 只读核对实际便携 payload；离线 / 升级可改 PackageKind 为 Offline / Upgrade
+powershell -ExecutionPolicy Bypass -File desktop/package-docs.ps1 -OutputRoot desktop/dist/portable -PackageKind Portable -VerifyOnly
+# 隔离的文档生成、版本漂移与打包回归（不运行安装卸载验收）
+python desktop/tests/release_docs_test.py
+```
+
 ## 产物
 
 - `desktop/dist/portable/Receiving.Native.exe`

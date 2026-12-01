@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "4.1.12",
+    [string]$Version = "",
     [Parameter(Mandatory = $true)][string]$WebView2Cab,
     [Parameter(Mandatory = $true)][string]$WebView2CabSha256,
     [string]$FfmpegArchive = "",
@@ -19,6 +19,7 @@ param(
 $ErrorActionPreference = "Stop"
 
 $desktopRoot = (Resolve-Path -LiteralPath $PSScriptRoot).Path
+$Version = & (Join-Path $desktopRoot "release-version.ps1") -Version $Version
 $distRoot = Join-Path $desktopRoot "dist"
 $installerSource = Join-Path $desktopRoot "installer\deps_setup.iss"
 $docsRoot = Join-Path $desktopRoot "installer\deps-docs"
@@ -184,7 +185,7 @@ foreach ($doc in @("LICENSE", "README.txt")) {
 Write-Host "== Add documentation =="
 $docsDest = Join-Path $payloadRoot "docs"
 New-Item -ItemType Directory -Force -Path $docsDest | Out-Null
-Copy-Item -Path (Join-Path $docsRoot "*") -Destination $docsDest -Recurse -Force
+& (Join-Path $desktopRoot "package-docs.ps1") -OutputRoot $docsDest -PackageKind Deps -Version $Version
 
 $strayData = Get-ChildItem -Path (Join-Path $payloadRoot "*") -Recurse -File -ErrorAction SilentlyContinue |
     Where-Object { ($_.Extension -in @(".db", ".sqlite", ".sqlite3")) -or ($_.Name -in @("native-settings.json", "native-connection.json")) }

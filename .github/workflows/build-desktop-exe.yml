@@ -1,4 +1,4 @@
-name: Build Desktop 3.0 EXE
+name: Windows 桌面版构建与发布
 
 on:
   workflow_dispatch:
@@ -26,7 +26,7 @@ concurrency:
 
 jobs:
   build:
-    name: Package desktop 3.0
+    name: 桌面版打包与验收
     runs-on: windows-latest
     outputs:
       version: ${{ steps.version.outputs.version }}

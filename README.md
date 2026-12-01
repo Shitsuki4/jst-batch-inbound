@@ -102,6 +102,10 @@ git push origin desktop-vX.Y.Z
 CI（[`build-desktop-exe.yml`](.github/workflows/build-desktop-exe.yml)）会构建便携 ZIP、离线安装包、运行依赖安装程序和升级安装程序，
 跑完回归与安装 / 覆盖升级 / 卸载验收后创建 GitHub Release。PR 修改 `desktop/**` 时也会自动构建。
 
+随包首页、使用说明和安装文件名示例在构建时从项目 `<Version>` 生成并回读校验。
+发版时还应复制并填写 [现场设备发版验收记录](desktop/installer/docs/现场设备发版验收记录.md)，
+绑定候选包版本、SHA256、设备型号及相机 / 扫码枪 / PDA 的实际测试结果；随包模板和合成源 CI 通过都不等于现场设备通过。
+
 ## 版本记录
 
 ### 4.1.12
