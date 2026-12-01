@@ -242,7 +242,7 @@ class PurchaseInAPI:
                     raise InboundError("入库单列表分页结束标记异常，跨电脑核对不完整，请重新核对")
                 if is_last is True or (is_last is None and len(rows) < self.INBOUND_PAGE_SIZE):
                     break
-                if is_last is False and len(rows) < self.INBOUND_PAGE_SIZE:
+                if not rows:
                     raise InboundError("入库单列表分页提前结束，跨电脑核对不完整，请重新核对")
             else:
                 raise InboundError("入库单列表超过安全分页保护上限，跨电脑核对不完整，请重新核对")

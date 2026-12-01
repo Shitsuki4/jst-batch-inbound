@@ -655,6 +655,15 @@ class SplitDeliveryTests(InboundTests):
                 with self.assertRaisesRegex(InboundError, '核对不完整'):
                     api.po_inbounds('123')
 
+    def test_short_page_with_more_results_checks_next_page(self):
+        head = {'io_id': '7800', 'o_id': '123', 'status': '待入库', 'remark': ''}
+        self.jst.list_page_overrides = {
+            1: {'datas': [head], 'dp': {'IsLast': False}},
+            2: {'datas': [dict(head, io_id='7801')], 'dp': {'IsLast': True}},
+        }
+        api = self.svc.context({'owner_co_id': 'OWNER', 'auth_co_id': 'WAREHOUSE'})
+        self.assertEqual([row['io_id'] for row in api.po_inbounds('123')], ['7800', '7801'])
+
     def test_remote_list_without_end_flag_reads_full_page_then_empty_page(self):
         self.jst.list_page_overrides = {
             1: {'datas': [
