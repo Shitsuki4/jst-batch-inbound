@@ -8,6 +8,7 @@ from contextlib import closing
 from datetime import datetime
 import hashlib
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath
 import shutil
@@ -88,22 +89,31 @@ def list_backups(backups_dir):
     for mp in sorted(root.glob("*/manifest.json"), reverse=True):
         try:
             m = json.loads(mp.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            if not isinstance(m, dict):
+                continue
+            files = m.get("files") or []
+            created = float(m.get("created") or 0)
+            if not math.isfinite(created):
+                continue
+            label = datetime.fromtimestamp(created).strftime("%Y-%m-%d %H:%M:%S") if created else ""
+            size = sum(int(f.get("bytes") or 0) for f in files)
+            names = [f.get("name") for f in files]
+        except (OSError, ValueError, TypeError, AttributeError, OverflowError):
             continue
-        files = m.get("files") or []
-        created = m.get("created") or 0
         reason = m.get("reason", "")
+        if not isinstance(reason, str):
+            continue
         out.append({
             "directory": str(mp.parent),
             "created": created,
-            "time": datetime.fromtimestamp(created).strftime("%Y-%m-%d %H:%M:%S") if created else "",
+            "time": label,
             "reason": reason,
             "reason_label": REASON_LABELS.get(reason, reason or "未知"),
             "version": m.get("version", ""),
             "format": m.get("format", 0),
             "complete": bool(m.get("complete")),
-            "size": sum(int(f.get("bytes") or 0) for f in files),
-            "dbs": [f.get("name") for f in files],
+            "size": size,
+            "dbs": names,
         })
     return out
 

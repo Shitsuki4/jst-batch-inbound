@@ -1130,13 +1130,10 @@ def restore_pending():
 
 
 def restore_source(q):
-    """id = folder name under data/backups (no traversal); path = explicit folder/manifest/zip."""
+    """id = listed backup identifier (legacy folder names accepted); path = explicit source."""
     bid, path = str(q.get("id") or "").strip(), str(q.get("path") or "").strip()
     if bid:
-        for row in restore.list_backups(BACKUPS.root):
-            if os.path.basename(row["directory"]) == bid:
-                return row["directory"]
-        raise ValueError("找不到该备份")
+        return BACKUPS.resolve(bid)
     if path:
         if not os.path.exists(path):
             raise ValueError("找不到备份文件：%s" % path)
@@ -1648,7 +1645,7 @@ class Handler(BaseHTTPRequestHandler):
     # holds state_lock (heartbeat feeds the watchdog). Every other /api/* GET runs
     # under state_lock so it cannot interleave with a locked POST on the shared
     # SQLite connection or the shared JstClient session.
-    LOCK_FREE_GETS = frozenset(("/api/heartbeat", "/api/pda/download/status",
+    LOCK_FREE_GETS = frozenset(("/api/heartbeat", "/api/pda/download/status", "/api/backup/status",
                                 "/api/report/clipboard/status", "/api/remote/status",
                                 "/api/update/status", "/api/diag/info", "/api/diag/logs",
                                 "/api/errors/codes", "/api/export-dir", "/api/export-dir/target",
@@ -1740,10 +1737,15 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/pda/download/status":
             return self._ok(**DOWNLOAD.status())
 
-        if path in ("/api/backup/status", "/api/pda/status", "/api/operations", "/api/operations/export"):
+        if path == "/api/backup/status":
+            try:
+                return self._ok(**BACKUPS.status())  # Shared drives must not hold the business lock.
+            except Exception as e:
+                return self._fail(str(e))
+
+        if path in ("/api/pda/status", "/api/operations", "/api/operations/export"):
             try:
                 with state_lock:
-                    if path == "/api/backup/status": return self._ok(**BACKUPS.status())
                     if path == "/api/pda/status": return self._ok(**LAN.status())
                     if path == "/api/operations/export":
                         return self._send(200, OPERATIONS.export(), "text/csv; charset=utf-8", {"Content-Disposition": "attachment; filename=operations.csv"})
@@ -2385,12 +2387,15 @@ class Handler(BaseHTTPRequestHandler):
     def _restore_get(self, path, q):
         try:
             if path == "/api/restore/list":
-                return self._ok(backups=restore.list_backups(BACKUPS.root), pending=restore_pending(),
+                with state_lock.released("backup-list"):
+                    rows = BACKUPS.list_backups()
+                return self._ok(backups=rows, pending=restore_pending(),
                                 blockers=restore_blockers())
             if path == "/api/restore/preview":
-                src = restore_source(q)
-                v = restore.verify(src) if os.path.isdir(src) else {"ok": True, "errors": []}
-                pv = restore.preview(src, DATA) if os.path.isdir(src) else None
+                with state_lock.released("backup-preview"):
+                    src = restore_source(q)
+                    v = restore.verify(src) if os.path.isdir(src) else {"ok": True, "errors": []}
+                    pv = restore.preview(src, DATA) if os.path.isdir(src) else None
                 return self._ok(verify={"ok": v["ok"], "errors": v["errors"]}, preview=pv,
                                 blockers=restore_blockers())
             if path == "/api/restore/result":
@@ -2446,9 +2451,19 @@ class Handler(BaseHTTPRequestHandler):
     def _post_api_backup_create(self):
         self._body()
         try:
-            return self._ok(backup=BACKUPS.create("manual"), **BACKUPS.status())
+            manifest = BACKUPS.create("manual")
+            with state_lock.released("backup-status"):
+                status = BACKUPS.status()
+            return self._ok(backup=manifest, **status)
         except Exception as e:
             return self._fail("备份失败：" + str(e))
+
+    def _post_api_backup_settings(self):
+        try:
+            return self._ok(**BACKUPS.update_settings(self._body()),
+                            note="备份设置已保存；清理仅在下一份自动备份成功并校验后执行。旧目录中的备份仍保留。")
+        except (ValueError, OSError) as e:
+            return self._fail("备份设置未保存：" + str(e), code=400)
 
     def _post_api_pda_download_start(self):
         b = self._body()
