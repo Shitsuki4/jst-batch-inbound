@@ -1338,6 +1338,33 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != "HEAD" and body:
             self.wfile.write(body)
 
+    def _send_file(self, code, path, ctype="application/octet-stream", extra=None, remove=False):
+        """Send a known-size file in bounded chunks, optionally deleting it afterwards."""
+        try:
+            size = os.path.getsize(path)
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(size))
+            self.send_header("Cache-Control", "no-store")
+            if self.close_connection and not any(k.lower() == "connection" for k in (extra or {})):
+                self.send_header("Connection", "close")
+            for k, v in (extra or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            if self.command != "HEAD":
+                with open(path, "rb") as source:
+                    while True:
+                        chunk = source.read(64 * 1024)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+        finally:
+            if remove:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+
     def _json(self, obj, code=200):
         self._oplog_resp = obj
         self._send(code, json.dumps(obj, ensure_ascii=False))
@@ -1624,7 +1651,8 @@ class Handler(BaseHTTPRequestHandler):
     LOCK_FREE_GETS = frozenset(("/api/heartbeat", "/api/pda/download/status",
                                 "/api/report/clipboard/status", "/api/remote/status",
                                 "/api/update/status", "/api/diag/info", "/api/diag/logs",
-                                "/api/errors/codes", "/api/export-dir", "/api/export-dir/target"))
+                                "/api/errors/codes", "/api/export-dir", "/api/export-dir/target",
+                                "/api/oplog/export"))
 
     def do_GET(self):
         self._rid = diaglog.new_request_id()
@@ -1732,8 +1760,11 @@ class Handler(BaseHTTPRequestHandler):
                                     min_retention_days=MIN_RETENTION_DAYS, max_retention_days=MAX_RETENTION_DAYS)
                 if path == "/api/oplog/export":
                     fn = "operation-log-%s.csv" % datetime.now().strftime("%Y%m%d-%H%M%S")
-                    return self._send(200, OPLOG.export_csv(q), "text/csv; charset=utf-8",
-                                      {"Content-Disposition": "attachment; filename=%s" % fn})
+                    result = OPLOG.export_csv_file(q)
+                    return self._send_file(200, result["path"], "text/csv; charset=utf-8",
+                                           {"Content-Disposition": "attachment; filename=%s" % fn,
+                                            "X-OpLog-Matched": str(result["total"]),
+                                            "X-OpLog-Exported": str(result["exported"])}, remove=True)
                 return self._ok(**OPLOG.query(q, q.get("limit") or 500, q.get("offset") or 0))
             except Exception as e:
                 return self._fail(str(e))

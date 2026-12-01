@@ -4,7 +4,7 @@
   var root = document.getElementById('oplog-view');
   if (!root) return;
   var PAGE = 50;
-  var rows = [], total = 0, page = 0, meta = null, busy = false, scope = { source: '', sid: '' };
+  var rows = [], total = 0, page = 0, meta = null, busy = false, exportBusy = false, scope = { source: '', sid: '' };
   function $(id) { return document.getElementById('ol-' + id); }
   function esc(v) { return String(v == null ? '' : v).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
   async function getJSON(url) {
@@ -65,12 +65,39 @@
         + (bad ? ' <span class="chip bad">' + esc({ fail: '失败', pending: '待确认' }[r.result] || r.result) + '</span>' : '') + '<br><small>' + esc(r.module_label) + '</small></td><td class="mono">' + noText(r)
         + '</td><td class="mono">' + esc(r.sku || r.code || '') + '</td><td>' + qtyText(r) + '</td><td>' + esc(r.summary) + '</td></tr>';
     }).join('') : '<tr><td colspan="7" class="empty">当前筛选无记录</td></tr>';
-    var more = '（共 ' + total + ' 条' + (total > 5000 ? '，导出仅含最近 5000 条，请缩小筛选范围' : '') + '）';
+    var more = '（共 ' + total + ' 条，CSV 将导出当前筛选命中的全部记录）';
     $('pageinfo').textContent = '第 ' + (page + 1) + ' / ' + pages + ' 页 ' + more;
     $('prev').disabled = page <= 0; $('next').disabled = page >= pages - 1;
     $('scope').hidden = !scope.sid;
     $('scope-text').textContent = scope.sid ? '仅显示收货单 #' + scope.sid + (scope.source ? '（' + ((meta && meta.modules && meta.modules[scope.source]) || scope.source) + '）' : '') + ' 的记录' : '';
+    updateExportLink();
+  }
+  function updateExportLink() {
     $('export').href = '/api/oplog/export?' + qs(filters());
+  }
+  function responseFilename(r) {
+    var cd = r.headers.get('Content-Disposition') || '', m = cd.match(/filename\s*=\s*([^;]+)/i);
+    return m ? m[1].trim().replace(/^"|"$/g, '') : 'operation-log.csv';
+  }
+  async function exportCsv(e) {
+    e.preventDefault();
+    if (exportBusy) return;
+    exportBusy = true;
+    var a = $('export'), msg = $('msg');
+    a.setAttribute('aria-busy', 'true');
+    msg.textContent = '正在导出当前筛选的完整操作日志…';
+    try {
+      var r = await fetch(a.href, { cache: 'no-store' });
+      if (!r.ok) throw Error('导出失败（HTTP ' + r.status + '）');
+      var blob = await r.blob(), url = URL.createObjectURL(blob), link = document.createElement('a');
+      link.href = url; link.download = responseFilename(r); document.body.appendChild(link); link.click(); link.remove();
+      setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+      msg.textContent = '导出完成：命中 ' + (r.headers.get('X-OpLog-Matched') || '?') + ' 条，导出 ' + (r.headers.get('X-OpLog-Exported') || '?') + ' 条。';
+    } catch (err) {
+      msg.textContent = '导出失败：' + (err.message || '网络错误');
+    } finally {
+      a.removeAttribute('aria-busy'); exportBusy = false;
+    }
   }
   async function run(fn) {
     if (busy) return; busy = true; $('msg').textContent = '加载中…';
@@ -116,8 +143,9 @@
   $('prev').onclick = function () { if (page > 0) { page--; run(function () { return load(false); }); } };
   $('next').onclick = function () { if ((page + 1) * PAGE < total) { page++; run(function () { return load(false); }); } };
   $('retention-save').onclick = saveRetention;
+  $('export').addEventListener('click', exportCsv);
   root.addEventListener('keydown', function (e) { if (e.key === 'Enter' && e.target.matches('input.ol-filter')) $('search').click(); });
-  ['start', 'end', 'device', 'op'].forEach(function (k) { $(k).addEventListener('change', function () { $('export').href = '/api/oplog/export?' + qs(filters()); }); });
+  ['start', 'end', 'po', 'sku', 'device', 'op'].forEach(function (k) { $(k).addEventListener('change', updateExportLink); });
   document.addEventListener('app:tab', function (e) { if (e.detail === 'oplog') run(function () { return loadMeta().then(function () { return load(false); }); }); });
 
   /* 外部入口：openOpLog({source:'receipt', sid:123}) 切到本页并按单过滤 */

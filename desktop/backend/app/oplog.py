@@ -9,12 +9,12 @@
 * 按保留天数（默认 180 天，可在操作记录页修改）定期清理。
 """
 import csv
-import io
 import json
 import logging
 import os
 import sqlite3
 import threading
+import tempfile
 import time
 from datetime import datetime
 
@@ -23,6 +23,10 @@ DEFAULT_RETENTION_DAYS = 180
 MIN_RETENTION_DAYS = 7
 MAX_RETENTION_DAYS = 3650
 QUERY_LIMIT_MAX = 5000
+EXPORT_FETCH_SIZE = 500
+
+CSV_HEADER = ["时间", "设备", "ERP账号", "模块", "操作类型", "结果", "采购单号", "外部单号",
+              "物流单号", "商品编码", "扫描条码", "操作前数量", "操作后数量", "数量变化", "说明", "记录ID"]
 
 _LOG = logging.getLogger("inbound.lifecycle")
 
@@ -401,22 +405,69 @@ class OpLog(object):
             r["qty_change"] = None
         return r
 
+    @staticmethod
+    def _csv_values(r):
+        return (
+            r["at_text"], r["device_label"], (r["erp_user"] or r["erp_uid"]),
+            r["module_label"], r["op_label"],
+            "成功" if r["result"] == "ok" else ("失败" if r["result"] == "fail" else r["result"]),
+            r["po_id"], r["outer_po_id"], r["tracking_no"], r["sku"], r["code"],
+            r["qty_before"], r["qty_after"], r["qty_change"], r["summary"], r["id"])
+
+    def export_csv_file(self, f=None, fetch_size=EXPORT_FETCH_SIZE):
+        """写出筛选条件对应的稳定快照，返回临时文件和同一快照的计数。"""
+        try:
+            fetch_size = max(1, int(fetch_size))
+        except (TypeError, ValueError):
+            fetch_size = EXPORT_FETCH_SIZE
+        fd, path = tempfile.mkstemp(prefix="operation-log-", suffix=".csv")
+        os.close(fd)
+        total = exported = 0
+        try:
+            with open(path, "w", encoding="utf-8", newline="") as out:
+                out.write("\ufeff")
+                writer = csv.writer(out)
+                writer.writerow(CSV_HEADER)
+                where, args = self._where(f)
+                with self.lock:
+                    db = self._connect(False)
+                    if db is None:
+                        return {"path": path, "total": 0, "exported": 0}
+                    try:
+                        db.execute("BEGIN")
+                        total = int(db.execute("SELECT COUNT(*) FROM op_log" + where, args).fetchone()[0])
+                        cursor = db.execute("SELECT * FROM op_log" + where + " ORDER BY id DESC", args)
+                        from exportfiles import csv_cell
+                        while True:
+                            batch = cursor.fetchmany(fetch_size)
+                            if not batch:
+                                break
+                            for raw in batch:
+                                row = self._present(dict(raw))
+                                writer.writerow([csv_cell(x) for x in self._csv_values(row)])
+                                exported += 1
+                        db.commit()
+                    except Exception:
+                        db.rollback()
+                        raise
+                    finally:
+                        db.close()
+            return {"path": path, "total": total, "exported": exported}
+        except Exception:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            raise
+
     def export_csv(self, f=None):
-        data = self.query(f, QUERY_LIMIT_MAX)
-        out = io.StringIO(newline="")
-        w = csv.writer(out)
-        w.writerow(["时间", "设备", "ERP账号", "模块", "操作类型", "结果", "采购单号", "外部单号",
-                    "物流单号", "商品编码", "扫描条码", "操作前数量", "操作后数量", "数量变化", "说明", "记录ID"])
-
-        from exportfiles import csv_cell
-
-        def cell(v):
-            return csv_cell(v)
-
-        for r in data["rows"]:
-            w.writerow([cell(x) for x in (
-                r["at_text"], r["device_label"], (r["erp_user"] or r["erp_uid"]),
-                r["module_label"], r["op_label"], "成功" if r["result"] == "ok" else ("失败" if r["result"] == "fail" else r["result"]),
-                r["po_id"], r["outer_po_id"], r["tracking_no"], r["sku"], r["code"],
-                r["qty_before"], r["qty_after"], r["qty_change"], r["summary"], r["id"])])
-        return ("\ufeff" + out.getvalue()).encode("utf-8")
+        """保留原有 bytes 接口；HTTP 下载使用 export_csv_file() 以流式发送。"""
+        result = self.export_csv_file(f)
+        try:
+            with open(result["path"], "rb") as source:
+                return source.read()
+        finally:
+            try:
+                os.unlink(result["path"])
+            except OSError:
+                pass
