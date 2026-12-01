@@ -471,7 +471,7 @@
         <div id="iv-history"></div>
       </div>
     </section>
-<section class="view" data-view="operations" id="operations-view"><div class="card"><div class="card-hd">异常与操作记录</div><p class="hint">按当前ERP登录范围显示最近记录。备注仅供核实，不会解锁明细或自动重发；入库异常从原单继续处理。</p><div class="row"><button class="btn btn-primary" id="op-refresh">刷新记录</button><label><input id="op-only" type="checkbox" checked> 仅看待处理</label><a class="btn btn-ghost" id="op-export" href="/api/operations/export">导出全部记录 CSV</a></div><p id="op-message" role="status"></p><div id="op-rows"></div></div></section>
+<section class="view" data-view="operations" id="operations-view"><div class="card"><div class="card-hd">异常与操作记录</div><p class="hint">按当前ERP登录范围展示全部未决盘点和PDA请求，以及最近已完成记录。授权主管可在电脑端人工结案；备注不解锁，结案不重发、不写ERP。</p><div class="row"><button class="btn btn-primary" id="op-refresh">刷新记录</button><label><input id="op-only" type="checkbox" checked> 仅看待处理</label><a class="btn btn-ghost" id="op-export" href="/api/operations/export">导出全部记录 CSV</a></div><form id="op-lookup" class="row"><select id="op-kind" class="select" aria-label="记录类型"><option value="receipt">PDA请求号</option><option value="inventory">盘点记录号</option></select><input id="op-ref" class="input" aria-label="原记录编号" placeholder="输入完整32位编号，包含较早和已结案记录" pattern="[0-9a-f]{32}" maxlength="32" required><button class="btn btn-ghost" type="submit">按编号查询</button></form><p id="op-message" role="status"></p><div id="op-rows"></div></div></section>
 <section class="view" data-view="oplog" id="oplog-view">
   <div class="card">
     <div class="card-hd">操作记录</div>

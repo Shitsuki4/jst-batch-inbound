@@ -101,6 +101,7 @@ from backup import BackupManager, VERSION
 import restore
 import exportfiles
 from operations import Operations
+from reconciliation import is_supervisor
 from pda import PdaHost
 from download import InstallerHost
 from remote_access import RemoteHost
@@ -1743,13 +1744,17 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 return self._fail(str(e))
 
-        if path in ("/api/pda/status", "/api/operations", "/api/operations/export"):
+        if path in ("/api/pda/status", "/api/operations", "/api/operations/export", "/api/operations/detail"):
             try:
                 with state_lock:
                     if path == "/api/pda/status": return self._ok(**LAN.status())
+                    review = not getattr(self, "_pda_request", False)
+                    if path == "/api/operations/detail":
+                        return self._ok(record=OPERATIONS.detail(q.get("kind"), q.get("ref"), review=review),
+                                        can_reconcile=review and is_supervisor(JST))
                     if path == "/api/operations/export":
                         return self._send(200, OPERATIONS.export(), "text/csv; charset=utf-8", {"Content-Disposition": "attachment; filename=operations.csv"})
-                    return self._ok(rows=OPERATIONS.rows())
+                    return self._ok(rows=OPERATIONS.rows(review=review), can_reconcile=review and is_supervisor(JST))
             except Exception as e:
                 return self._fail(str(e))
 
@@ -2551,6 +2556,17 @@ class Handler(BaseHTTPRequestHandler):
         try:
             OPERATIONS.note(str(b.get("kind") or ""), str(b.get("ref") or ""), b.get("text", ""), self._actor())
             return self._ok(msg="备注已追加；未解锁或重新执行任何操作")
+        except Exception as e:
+            return self._fail(str(e))
+
+    def _post_api_operations_reconcile(self):
+        if getattr(self, "_pda_request", False):
+            return self._fail("人工对账结案只能由授权主管在电脑端操作", code=403)
+        try:
+            result = OPERATIONS.reconcile(self._body(), self._actor())
+            return self._ok(resolution=result, msg="已人工对账结案；未重放扫码、未修改实收或ERP库存")
+        except PermissionError as e:
+            return self._fail(str(e), code=403, error_code="E-REQ-1403")
         except Exception as e:
             return self._fail(str(e))
 

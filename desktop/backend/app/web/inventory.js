@@ -27,7 +27,7 @@
   }
   async function history() {
     var r=await api('history');
-    var labels={verified:'当前数量已核对',unknown:'结果待核实，禁止重发',sending:'提交中／待核实',rejected:'ERP明确拒绝',stale:'已失效，未写入'};
+    var labels={verified:'当前数量已核对',unknown:'结果待核实，禁止重发',sending:'提交中／待核实',rejected:'ERP明确拒绝',stale:'已失效，未写入',closed:'已人工对账结案（未重写库存）'};
     $('history').innerHTML=r.rows.length ? r.rows.map(function(j){var s=j.snapshot;
       return '<div class="inbound-job"><b>'+esc(s.sku_id)+' · '+esc(labels[j.status] || j.status)+'</b> <span class="chip">'+esc(s.old_qty)+' → '+esc(s.target_qty)+'</span>'
         +'<p>货主 '+esc(s.owner)+' / 仓库公司 '+esc(s.auth)+' / '+esc(s.warehouse)+' · 仓位 '+esc(s.position || s.bin || '暂存位')+' · 明细 '+esc(s.pack_item_id)+'</p>'
