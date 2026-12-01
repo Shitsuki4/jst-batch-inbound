@@ -4,12 +4,17 @@ using Receiving.Native;
 
 public static class SyntheticChecks {
  public static async Task<int> Worker(string engine,string[] original){
+  if(original.Contains("copy") && File.Exists(original[Array.IndexOf(original,"-i")+1])){
+   var result=await Recorder.Run(engine,original,60);
+   Console.Error.Write(result.Err);
+   return result.Code;
+  }
   if(!original.Any(a=>a.StartsWith("video=synthetic",StringComparison.Ordinal)))throw new InvalidOperationException("Synthetic worker refuses physical devices");
   var input=Array.IndexOf(original,"-i");
   // Keep the fixture on the same real-time clock as a camera so the overlay
   // update path is exercised for the full 30 seconds instead of racing EOF.
   var source="testsrc2=size=1280x720:rate=30";
-  if(original.Any(a=>a.StartsWith("video=synthetic-cont",StringComparison.Ordinal))){
+  if(original.Any(a=>a.StartsWith("video=synthetic-cont",StringComparison.Ordinal)||a=="video=synthetic-fragment")){
    var font=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Fonts),"consola.ttf").Replace('\\','/').Replace(":","\\:");
    source+=$",drawtext=fontfile='{font}':text='frame %{{n}}  %{{pts\\:hms}}':fontsize=28:fontcolor=white:box=1:y=h-80,drawbox=x=0:y=ih-24:w=320:h=24:color=black:t=fill";
    // A machine-readable binary frame counter below the visible timecode.

@@ -18,6 +18,13 @@ public static class ContinuousChecks {
    var ids=new List<int>();for(var i=0;i<bytes.Length;i+=16){var id=0;for(var bit=0;bit<16;bit++)if(bytes[i+bit]>128)id|=1<<bit;ids.Add(id);}return ids;
   }
   Check(File.Exists(engine)&&File.Exists(probe),"真实 FFmpeg/ffprobe 可用");
+  // A closed stream ending after moof has lost its payload. It must release the capture session.
+  using(var truncated=new MemoryStream(new byte[]{0,0,0,8,109,111,111,102})){
+   try{
+    await FragmentedMp4Reader.ReadAsync(truncated,(_,_,_,_)=>Task.CompletedTask).WaitAsync(TimeSpan.FromSeconds(2));
+    throw new Exception("缺少 mdat 的片段被接受");
+   }catch(EndOfStreamException){Check(true,"采集连接在片段中断开时及时上报截断");}
+  }
   var literal=Path.Combine(root,"tracking%d_%%_%06d.mp4");
   Check(ArchiveLayout.PatternFile(literal.Replace("tracking%d","tracking%%d"),7)==Path.Combine(root,"tracking%d_%_000007.mp4"),"分段文件名中的字面百分号不会被误当成序号");
   await using(var r=New("synthetic-cont",2.5)){
@@ -47,6 +54,40 @@ public static class ContinuousChecks {
    var starts=Directory.GetFiles(r.DirectoryPath,"capture-starts.jsonl",SearchOption.AllDirectories).SelectMany(File.ReadAllLines).ToArray();
    Check(starts.Length==1,"全部自动时长分段仅启动一个采集进程");
    await File.WriteAllTextAsync(Path.Combine(root,"continuous-frames.json"),JsonSerializer.Serialize(new{frames=all.Count,first=all[0],last=all[^1],segments=segments.Select(s=>new{s.File,s.Duration,s.FirstFrameAt,s.EndAt})},Recorder.JsonOptions));
+  }
+  async Task<List<int>> CheckFragmentCapture(string name,double limitSeconds,long sizeLimit=180_000){
+   await using var r=New("synthetic-fragment",limitSeconds);r.DirectoryPath=Path.Combine(root,name switch{"synthetic-fragment-size-only"=>"fs","synthetic-fragment-size-duration"=>"fd","synthetic-fragment-size-duration-time-first"=>"ft",_=>throw new ArgumentOutOfRangeException(nameof(name))});r.MaxSegmentBytes=sizeLimit;
+   if(limitSeconds>0)r.MaxSegmentSeconds=limitSeconds;
+   var context=new VideoContext{Source="无采购单",SessionId=802,BatchId=9,Tracking="FC,%d"};
+   await r.StartAsync(context.Tracking,context.Key,context);var first=r.Current!;await r.SetEvidenceAsync("分段保护",true);
+   await Pump(r,9);Check(r.Rollovers>=1,"连续字节分段命中配置上限并持续采集（"+name+"）");
+   var updates=context.Copy();updates.LastSku="FRAGMENT-UPDATE";updates.ConfirmedQuantity=8;await r.UpdateContextAsync(updates);
+   var captureLogs=Directory.GetFiles(r.DirectoryPath,"capture-starts.jsonl",SearchOption.AllDirectories);
+   Check(captureLogs.Length==1&&File.ReadAllLines(captureLogs[0]).Length==1,"大小分段期间只启动一次相机捕获进程（"+name+"）");
+   await r.StopAsync("连续字节分段关闭测试");var segments=Segments(r);
+   Check(segments.Count>=2&&segments.All(s=>s.State=="saved"),"连续字节分段逐段通过 ffprobe 并保存索引（"+name+"）");
+   Check(segments.Take(segments.Count-1).All(s=>sizeLimit>180_000?new FileInfo(s.File).Length<sizeLimit:new FileInfo(s.File).Length>=sizeLimit&&new FileInfo(s.File).Length<sizeLimit+100_000),"按已触发的大小/时长边界旋转独立GOP（"+name+"）");
+   Check(segments.All(s=>s.Tracking==context.Tracking&&s.BatchKey==context.Key&&s.Note=="分段保护"&&s.Protected),"物流、批次、备注及售后保护跨大小分段继承（"+name+"）");
+   Check(segments[0].Context.LastSku==""&&segments[^1].Context.LastSku=="FRAGMENT-UPDATE","叠字业务上下文只更新后续片段（"+name+"）");
+   Check(segments.All(s=>s.CaptureGaps.Count==0&&s.GapBeforeSeconds<.04),"大小分段索引连续对应采集时间轴（"+name+"）");
+   var all=new List<int>();foreach(var s in segments)all.AddRange(await Decode(s));
+   Check(all.Count>200&&all.Zip(all.Skip(1)).All(pair=>pair.Second==pair.First+1),"跨已旋转MP4逐帧解码且计数码没有丢帧或重复（"+name+"）");
+   return all;
+  }
+  var sizeFrames=await CheckFragmentCapture("synthetic-fragment-size-only",0);
+  Check(sizeFrames.Count>200,"大小单限保留足够逐帧录像证据");
+  await CheckFragmentCapture("synthetic-fragment-size-duration",2);
+  await CheckFragmentCapture("synthetic-fragment-size-duration-time-first",1,1_000_000);
+  var timeFirst=Directory.GetFiles(Path.Combine(root,"ft"),"*.mp4.json",SearchOption.AllDirectories).Select(f=>ArchiveLayout.Read(Path.Combine(root,"ft"),f)).OrderBy(s=>s.FirstFrameAt).ToArray();
+  Check(timeFirst.Take(timeFirst.Length-1).All(s=>s.Reason.Contains("时长上限")&&!s.Reason.Contains("大小")&&s.Duration>=1&&new FileInfo(s.File).Length<1_000_000),"并用大小与时长时保持先到先分段且时长可先触发");
+  await using(var r=New("synthetic-fragment",0)){
+   r.DirectoryPath=Path.Combine(root,"fdisk");r.MaxSegmentBytes=180_000;
+   await r.StartAsync("DISK-FRAGMENT","isolated-fragment-disk");await Pump(r,3);
+   r.FreeSpace=_=>0;await r.HealthAsync();var segments=Segments(r);
+   Check(!r.Active&&r.Current!.State=="saved"&&r.Current.Reason.Contains("磁盘"),"连续大小分段命中磁盘停止阈值时正常结束并保存末段");
+   Check(segments.Count>=1&&segments.All(s=>s.State=="saved"),"磁盘停止留下所有已核验、可回放的连续分段");
+   var starts=Directory.GetFiles(r.DirectoryPath,"capture-starts.jsonl",SearchOption.AllDirectories);
+   Check(starts.Length==1&&File.ReadAllLines(starts[0]).Length==1,"磁盘停止之前大小分段未重启采集进程");
   }
   await using(var r=New("synthetic-cont-gap",4)){
    await r.StartAsync("GAP","isolated-gap");await Pump(r,5);r.FreeSpace=_=>0;await r.HealthAsync();var segments=Segments(r);
