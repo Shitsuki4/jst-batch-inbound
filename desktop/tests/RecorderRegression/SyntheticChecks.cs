@@ -4,11 +4,20 @@ using Receiving.Native;
 
 public static class SyntheticChecks {
  public static async Task<int> Worker(string engine,string[] original){
-  if(!original.Contains("video=synthetic"))throw new InvalidOperationException("Synthetic worker refuses physical devices");
+  if(!original.Any(a=>a.StartsWith("video=synthetic",StringComparison.Ordinal)))throw new InvalidOperationException("Synthetic worker refuses physical devices");
   var input=Array.IndexOf(original,"-i");
   // Keep the fixture on the same real-time clock as a camera so the overlay
   // update path is exercised for the full 30 seconds instead of racing EOF.
-  var args=new List<string>{"-hide_banner","-loglevel","info","-n","-re","-f","lavfi","-i","testsrc2=size=1280x720:rate=30"};
+  var source="testsrc2=size=1280x720:rate=30";
+  if(original.Any(a=>a.StartsWith("video=synthetic-cont",StringComparison.Ordinal))){
+   var font=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Fonts),"consola.ttf").Replace('\\','/').Replace(":","\\:");
+   source+=$",drawtext=fontfile='{font}':text='frame %{{n}}  %{{pts\\:hms}}':fontsize=28:fontcolor=white:box=1:y=h-80,drawbox=x=0:y=ih-24:w=320:h=24:color=black:t=fill";
+   // A machine-readable binary frame counter below the visible timecode.
+   for(var bit=0;bit<16;bit++)source+=$",drawbox=x={bit*20+2}:y=ih-22:w=16:h=20:color=white:t=fill:enable='mod(floor(n/{1<<bit}),2)'";
+   if(original.Any(a=>a.StartsWith("video=synthetic-cont-gap",StringComparison.Ordinal)))source+=",select='not(between(n,30,59))'";
+   await File.AppendAllTextAsync("capture-starts.jsonl",JsonSerializer.Serialize(new{pid=Environment.ProcessId,args=original})+Environment.NewLine);
+  }
+  var args=new List<string>{"-hide_banner","-loglevel","info","-n","-re","-f","lavfi","-i",source};
   args.AddRange(original[(input+2)..]);
   using var p=Process.Start(Recorder.StartInfo(engine,args,Environment.CurrentDirectory))!;
   // Only the test source changes; output branches, overlay, preview and q-stop remain production arguments.

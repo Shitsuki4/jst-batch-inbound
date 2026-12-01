@@ -42,6 +42,11 @@ void Check(bool condition,string message,object? detail=null){if(!condition)thro
 async Task Pump(Recorder rec,int seconds){var sw=Stopwatch.StartNew();while(sw.Elapsed.TotalSeconds<seconds){await rec.HealthAsync();await Task.Delay(100);}}
 Recorder New(string name)=>new(){Engine=path,Probe=path,Camera=name,DirectoryPath=Path.Combine(dir,name),MinFreeBytes=0,RequireDiskConfiguration=false,CaptureFormat="mjpeg"};
 try{
+ if(args.Contains("--continuous")){
+  foreach(var check in await ContinuousChecks.Run(dir,Environment.GetEnvironmentVariable("SYNTH_FFMPEG")!,Environment.GetEnvironmentVariable("SYNTH_FFPROBE")!))Check(true,check);
+  await File.WriteAllTextAsync(Path.Combine(dir,"result.json"),JsonSerializer.Serialize(new{ok=true,scope="Continuous synthetic capture only; no physical camera or business data",checks},Recorder.JsonOptions));
+  Console.WriteLine(JsonSerializer.Serialize(new{ok=true,checks},Recorder.JsonOptions));return 0;
+ }
  if(args.Contains("--synthetic")){
   foreach(var check in await SyntheticChecks.Run(dir,Environment.GetEnvironmentVariable("SYNTH_FFMPEG")!,Environment.GetEnvironmentVariable("SYNTH_FFPROBE")!))Check(true,check);
   await File.WriteAllTextAsync(Path.Combine(dir,"result.json"),JsonSerializer.Serialize(new{ok=true,scope="Synthetic lavfi only; production Recorder, no device or business data",checks},Recorder.JsonOptions));

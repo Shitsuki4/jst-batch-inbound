@@ -6,6 +6,7 @@ using System.Text.RegularExpressions;
 namespace Receiving.Native;
 
 public sealed record PurchaseLink(string Po, string Outer);
+public sealed record VideoCaptureGap(double StartSeconds,double EndSeconds);
 public sealed class VideoContext {
  public string Source { get; set; } = "普通";
  public long SessionId { get; set; }
@@ -37,6 +38,8 @@ public sealed class VideoSegment {
  public string State { get; set; } = "starting";
  public string Reason { get; set; } = "";
  public double Duration { get; set; }
+ public List<VideoCaptureGap> CaptureGaps { get; set; } = new();
+ public double GapBeforeSeconds { get; set; }
  public string Note { get; set; } = "";
  public bool Protected { get; set; }
  public List<string> Photos { get; set; } = new(); // basenames only, never arbitrary paths
@@ -44,6 +47,11 @@ public sealed class VideoSegment {
  public string PreviousFile { get; set; } = "";
  public DateTimeOffset? ArchivedAt { get; set; }
 }
+
+// A single FFmpeg capture can write a numbered sequence while the camera and
+// filter graph stay alive.  The reservation marker prevents another recorder
+// from choosing the same filename pattern before the child process starts.
+public sealed record ContinuousReservation(string Pattern, string FirstFile, string Marker);
 
 public static class ArchiveLayout {
  public static readonly JsonSerializerOptions Json = new() { WriteIndented = true, PropertyNameCaseInsensitive = true };
@@ -121,6 +129,35 @@ public static class ArchiveLayout {
    throw new IOException("文件名正在被占用，请稍后重试；未覆盖旧录像");
   }
  }
+ public static string PatternFile(string pattern, int index) {
+  var slots=0;
+  var name=Regex.Replace(Path.GetFileName(pattern),"%%|%(?:0(?<width>\\d+))?d",match=>{
+   if(match.Value=="%%")return "%";
+   slots++;var width=match.Groups["width"].Success?int.Parse(match.Groups["width"].Value):0;
+   return index.ToString(width>0?"D"+width:"D",System.Globalization.CultureInfo.InvariantCulture);
+  });
+  if(slots!=1||index<0)throw new ArgumentException("录像分段文件名格式无效");
+  return Path.Combine(Path.GetDirectoryName(pattern)!,name);
+ }
+ public static ContinuousReservation ReserveContinuous(string root, VideoContext context, DateTimeOffset at) {
+  lock(allocationGate) {
+   for(var attempt=0;attempt<10;attempt++) {
+    var basePath=Candidate(root,context,at);var folder=Path.GetDirectoryName(basePath)!;
+    // FFmpeg treats percent signs as pattern directives, including those in
+    // a tracking number. Escape literal percent signs before adding our slot.
+    var stem=Path.GetFileNameWithoutExtension(basePath).Replace("%","%%");
+    var token=Guid.NewGuid().ToString("N")[..8];
+    var pattern=Checked(root,Path.Combine(folder,stem+"_cont_"+token+"_%06d.mp4"));
+    var first=PatternFile(pattern,0);var marker=Checked(root,basePath+".reserve");
+    Directory.CreateDirectory(folder);Checked(root,folder,true);
+    if(File.Exists(first)||File.Exists(first+".json"))continue;
+    try { using(new FileStream(marker,FileMode.CreateNew,FileAccess.Write,FileShare.None)){} }
+    catch(IOException) { continue; }
+    return new ContinuousReservation(pattern,first,marker);
+   }
+   throw new IOException("录像分段文件名正在被占用，请稍后重试；未覆盖旧录像");
+  }
+ }
  public static void AtomicJson<T>(string root,string path,T value) {
   path = Checked(root,path); var temp = Checked(root,path+".tmp."+Guid.NewGuid().ToString("N")[..8]);
   try {
@@ -135,7 +172,7 @@ public static class ArchiveLayout {
   var s = JsonSerializer.Deserialize<VideoSegment>(System.IO.File.ReadAllText(sidecar),Json) ?? throw new IOException("录像索引为空");
   if (string.IsNullOrWhiteSpace(s.Id) || !Checked(root,s.File).Equals(sidecar[..^5],StringComparison.OrdinalIgnoreCase) || !s.File.EndsWith(".mp4",StringComparison.OrdinalIgnoreCase)) throw new IOException("录像索引路径不匹配");
   if (s.Context == null || string.IsNullOrEmpty(s.Context.Tracking)) s.Context = VideoContext.For(s.Tracking,s.BatchKey);
-  s.Photos ??= new(); return s;
+  s.Photos ??= new();s.CaptureGaps ??= new(); return s;
  }
  public static IEnumerable<string> Sidecars(string root) {
   root = Root(root); if (!System.IO.Directory.Exists(root)) yield break;
