@@ -38,10 +38,14 @@ class Operations:
         for r in self.db.execute("SELECT * FROM inbound_job WHERE login_co_id=? ORDER BY id DESC LIMIT 100", (co,)):
             s = json.loads(r["snapshot_json"])
             out.append({"kind":"inbound", "ref":str(r["id"]), "sid":r["session_id"], "status":r["status"],
-                "title":"采购单 " + str(s.get("po_id", "")) + " / 入库单 " + (r["io_id"] or "待核实"),
+                "title":"采购单 " + str(s.get("po_id", "")) + " / 入库单 " + (r["io_id"] or ("已结案无原单" if r['status'] == 'closed_no_order' else "待核实")),
                 "scope":str(s.get("owner_co_id", "")) + " / " + str(s.get("auth_co_id", "")) + " / " + str((s.get("warehouse") or {}).get("name", "旧版原仓库")),
                 "detail": "实收生成待入库单；未自动确认入库", "error":r["error"],
                 "actor":"ERP公司 " + co, "created":r["created_at"]})
+            closure = self.db.execute('SELECT evidence_json FROM inbound_closure WHERE job_id=?', (r['id'],)).fetchone()
+            if closure:
+                c = json.loads(closure['evidence_json'])
+                out[-1]['detail'] = 'ERP查无原单人工结案；未重发。核查范围：%s；时间：%s 至 %s；依据：%s；结案人：%s；结案时间：%s' % (c['search_scope'], c['checked_from'], c['checked_at'], c['basis'], c['actor'], c['closed_at'])
         for r in self.db.execute("SELECT * FROM pda_request WHERE login_co_id=? AND login_uid=? AND status!='done' ORDER BY created DESC LIMIT 100", (co,uid)):
             out.append({"kind":"receipt", "ref":r["id"], "status":r["status"], "title":"PDA收货请求",
                 "scope":r["path"], "detail":"先核对本地实收明细，不要重新扫描同一件", "error":"处理结果待人工核实", "actor":r["actor"], "created":r["created"]})

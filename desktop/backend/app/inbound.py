@@ -532,6 +532,10 @@ class InboundService:
                     "auth_co_id": text(session.get("auth_co_id")),
                     "batches": batches, "items": products,
                     "validate_purchase_details": validate_purchase}
+        closed = [j['id'] for j in self.store.inbound_jobs(sid) if j['status'] == 'closed_no_order']
+        if closed:
+            # 新预览取得新指纹；旧 create 重放仍命中原结案请求并失败，不能自动重发。
+            snapshot['reconciled_job_ids'] = sorted(closed)
         if mode is not None:
             snapshot.update(mode=mode, excluded_items=excluded)
         # 已实际发现的多采购行不能通过换方式或重启应用绕回按 SKU 写入路径。
@@ -656,7 +660,7 @@ class InboundService:
             raise InboundError("没有尚未生成入库单的正数实收明细")
         if not fingerprint or fingerprint != preview["fingerprint"]:
             raise InboundError("实收明细、仓库或入库方式已变化，请重新预览并确认")
-        if any(j["status"] not in ("complete", "rejected") for j in preview["jobs"]):
+        if any(j["status"] not in ("complete", "rejected", "closed_no_order") for j in preview["jobs"]):
             raise InboundError("该收货批次尚有未完成的入库记录，请先核对/继续原单")
         if snapshot.get("purchase_lines"):
             raise InboundError(SPLIT_PROTOCOL_BLOCK)
@@ -721,6 +725,8 @@ class InboundService:
             raise InboundError("找不到入库生成记录")
         if job["status"] == "rejected":
             raise InboundError("该创建请求已被拒绝，请重新预览后生成")
+        if job['status'] == 'closed_no_order':
+            raise InboundError('该请求已人工结案（ERP查无原单），禁止续作或重发；请重新预览并确认')
         snapshot = json.loads(job["snapshot_json"])
         api = self.context(snapshot)
         if text(self.client.coid) != job["login_co_id"]:

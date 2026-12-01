@@ -82,7 +82,7 @@ class StrictInbound(InboundService):
         if not report['can_create']:
             raise InboundError('采购单与实收未通过核对，请处理差异后重新核对')
         s = report['session']
-        peer = self.store.db.execute("SELECT j.id FROM inbound_job j JOIN session p ON p.id=j.session_id WHERE j.session_id<>? AND p.po_id=? AND p.owner_co_id=? AND p.auth_co_id=? AND j.status<>'rejected' LIMIT 1", (sid,s['po_id'],s['owner_co_id'],s['auth_co_id'])).fetchone()
+        peer = self.store.db.execute("SELECT j.id FROM inbound_job j JOIN session p ON p.id=j.session_id WHERE j.session_id<>? AND p.po_id=? AND p.owner_co_id=? AND p.auth_co_id=? AND j.status NOT IN ('rejected','closed_no_order') LIMIT 1", (sid,s['po_id'],s['owner_co_id'],s['auth_co_id'])).fetchone()
         if peer: raise InboundError('此采购单已在另一个无采购单批次提交入库，请先核查原单')
         self.store.set_kv('inbound_validate_purchase', '1')
         result = super().preview(sid, wh_id)
@@ -124,7 +124,7 @@ class UnplannedService:
                     auth=(m['catalog_auth'] if m else '') or s.get('auth_co_id',''))
 
     def locked(self, sid):
-        return any(j['status'] != 'rejected' for j in self.store.inbound_jobs(sid))
+        return any(j['status'] not in ('rejected', 'closed_no_order') for j in self.store.inbound_jobs(sid))
 
     def guard(self, sid, revision, *, reconciliation=False):
         if self.session(sid)['state']=='closed' and not reconciliation: raise ValueError('该批次已结单，不可继续登记或修改实收；采购核对与原入库流程保留')

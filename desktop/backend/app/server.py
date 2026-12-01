@@ -1044,7 +1044,7 @@ STATE_LOCK.register_audit(lambda: _locked_connections(audit=True))
 def rematch_other_inbound(po_id, owner, auth):
     """新采购单在其他收货方式（无采购单 / 联合）里有没有入库记录；有则返回那种方式的名字。"""
     # 4.1.8：只拦还没处理完的入库记录；那边已完成的入库是另一批货，换过来不会重复（同物流单号另有核对）
-    sql = ("SELECT 1 FROM inbound_job j JOIN session s ON s.id=j.session_id WHERE j.status NOT IN ('rejected','complete')"
+    sql = ("SELECT 1 FROM inbound_job j JOIN session s ON s.id=j.session_id WHERE j.status NOT IN ('rejected','complete','closed_no_order')"
            " AND s.po_id=? AND COALESCE(s.owner_co_id,'')=? AND COALESCE(s.auth_co_id,'')=? LIMIT 1")
     args = (str(po_id), str(owner or ""), str(auth or ""))
     for name, store in purchase_sources().items():
@@ -1063,7 +1063,7 @@ def cross_receipt_guard(store,sid):
     if JOINT.instance is None and not os.path.exists(os.path.join(DATA,'joint_receipts.db')):return
     target=store.get_session(sid)
     from purchase_watch import identity
-    for row in JOINT.store.db.execute("SELECT j.*,s.po_id,s.owner_co_id,s.auth_co_id,t.group_sid FROM inbound_job j JOIN session s ON s.id=j.session_id JOIN joint_stage t ON t.sid=s.id WHERE j.status<>'rejected'"):
+    for row in JOINT.store.db.execute("SELECT j.*,s.po_id,s.owner_co_id,s.auth_co_id,t.group_sid FROM inbound_job j JOIN session s ON s.id=j.session_id JOIN joint_stage t ON t.sid=s.id WHERE j.status NOT IN ('rejected','closed_no_order')"):
         j=dict(row)
         if store is JOINT.store and j['session_id']==sid:continue
         if identity(j)!=identity(target):continue
@@ -1163,7 +1163,7 @@ def restore_blockers():
             dbs.append((label, sqlite3.connect(uri, uri=True, timeout=5), True))
     for label, db, own in dbs:
         try:
-            if _restore_busy_rows(db, "SELECT COUNT(*) FROM inbound_job WHERE status NOT IN ('complete','rejected')"):
+            if _restore_busy_rows(db, "SELECT COUNT(*) FROM inbound_job WHERE status NOT IN ('complete','rejected','closed_no_order')"):
                 out.append("%s有未完成的入库" % label)
         finally:
             if own:
@@ -2259,6 +2259,49 @@ class Handler(BaseHTTPRequestHandler):
             return self._ok(draft=draft, msg="本地分配草稿已保存并回读核对，尚未写入 ERP。")
         except Exception as e:
             return self._fail(str(e))
+
+    def _inbound_reconcile(self, closing=False):
+        from inbound_reconcile import InboundReconciliation, permitted
+        # Host / Origin / native-token 校验已由桌面入口执行；还必须校验真实连接双方地址。
+        try:
+            local = (ipaddress.ip_address(self.client_address[0]).is_loopback and
+                     ipaddress.ip_address(self.server.server_address[0]).is_loopback)
+        except ValueError:
+            local = False
+        if not local:
+            return self._fail('人工结案仅限本机电脑端操作', code=403)
+        if not permitted(JST):
+            return self._fail('当前ERP身份没有人工结案权限，请由主机管理员授权', code=403)
+        try:
+            b = self._body()
+            source = b.get('source')
+            sid, job_id = int(b.get('sid') or 0), int(b.get('job_id') or 0)
+            if source == 'receipt':
+                service = INBOUND
+            elif source == 'unplanned':
+                service = UNPLANNED.inbound
+            elif source == 'joint':
+                stage = JOINT.stage(sid)
+                if stage['cancelled']:
+                    raise InboundError('分配已取消，不能结案')
+                JOINT.group(stage['group_sid'])
+                service = JOINT.inbound
+            else:
+                raise InboundError('请选择明确的入库记录来源')
+            reconcile = InboundReconciliation(service, source)
+            if not closing:
+                return self._ok(**reconcile.preview(sid, job_id))
+            job = reconcile.close(sid, job_id, b)
+            return self._ok(job={k: v for k, v in job.items() if k != 'snapshot_json'},
+                            msg='已登记ERP查无原单并结案；未创建或重发入库单。请重新预览并明确确认下一次生成。')
+        except Exception as e:
+            return self._fail(str(e))
+
+    def _post_api_inbound_reconcile_preview(self):
+        return self._inbound_reconcile()
+
+    def _post_api_inbound_reconcile_close(self):
+        return self._inbound_reconcile(closing=True)
 
     def _post_api_inbound_create(self):
         b = self._body()

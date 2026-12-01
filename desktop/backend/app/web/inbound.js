@@ -61,7 +61,7 @@
   }
   function render(r) {
     var snap = r.snapshot, jobs = r.jobs || [];
-    var unresolved = jobs.some(function (j) { return j.status !== 'complete' && j.status !== 'rejected'; });
+    var unresolved = jobs.some(function (j) { return j.status !== 'complete' && j.status !== 'rejected' && j.status !== 'closed_no_order'; });
     var h = '<p>采购单 <b>' + esc(snap.po_id) + '</b> · 本次待生成 <b>'
       + snap.batches.length + '</b> 个物流单号 / <b>' + snap.items.length + '</b> 种商品 / 实收 <b>'
       + esc(r.total_qty) + '</b> 件</p>'
@@ -115,8 +115,8 @@
     } else h += '<p class="empty">暂无可生成的新实收；已生成记录见下方。</p>';
     if (unresolved) h += '<p class="inbound-warning">有尚未核对完成的记录，必须先处理原单，不能再次开单。</p>';
     if (jobs.length) h += '<h3>入库生成记录</h3>' + jobs.map(function (j) {
-      var completed = j.status === 'complete', rejected = j.status === 'rejected';
-      return '<div class="inbound-job"><b>' + (j.io_id ? '入库单 ' + esc(j.io_id) : (rejected ? '创建被拒绝' : '创建结果待核实'))
+      var completed = j.status === 'complete', rejected = j.status === 'rejected' || j.status === 'closed_no_order';
+      return '<div class="inbound-job"><b>' + (j.io_id ? '入库单 ' + esc(j.io_id) : (j.status === 'closed_no_order' ? '已人工结案 · ERP查无原单' : rejected ? '创建被拒绝' : '创建结果待核实'))
         + '</b><span class="chip">' + (completed ? '实收核对完成' : (rejected ? '未生成，可重新预览' : (j.io_id ? '待继续完成' : '禁止重复开单'))) + '</span>'
         + '<div>' + esc(j.created_at) + (j.warehouse ? ' · 入库仓库：' + esc(j.warehouse.name) : ' · 旧版记录：沿用原单仓库') + '</div>'
         + '<div>本单方式：' + (j.validate_purchase_details === false ? '全部实收编码' : '采购单内编码') + '</div>'
@@ -124,7 +124,8 @@
         + (!completed && !rejected && !j.io_id ? '<p>请先在聚水潭按该采购单核查；仅可关联原空草稿或数量完全一致的原单，不能另建一张。</p>'
           + '<label>原入库单号 <input class="input inbound-bind-id" data-job="' + j.id + '" inputmode="numeric" placeholder="聚水潭 io_id"></label>' : '')
         + (!completed && !rejected ? '<button class="btn btn-ghost inbound-resume" data-job="' + j.id + '" data-bind="' + (!j.io_id ? '1' : '0') + '">'
-          + (j.io_id ? '继续完成原单（不重建）' : '确认关联原单并核对') + '</button>' : '') + '</div>';
+          + (j.io_id ? '继续完成原单（不重建）' : '确认关联原单并核对') + '</button>' : '')
+        + (window.InboundReconcile ? InboundReconcile.button(j, 'receipt', sid) + InboundReconcile.history(j) : '') + '</div>';
     }).join('');
     dialog.querySelector('.inbound-content').innerHTML = h;
     dialog.querySelector('.inbound-change-mode').onclick = chooseMode;
@@ -179,6 +180,13 @@
     if (!dialog.open) dialog.showModal();
     chooseMode();
   };
+  document.addEventListener('inbound-reconciled', function (e) {
+    if (e.detail.source === 'receipt' && e.detail.sid === sid && dialog.open) {
+      selectedWh = '';
+      load('请重新选择仓库、预览并确认；旧确认不会重发。', false);
+      document.dispatchEvent(new CustomEvent('inbound-updated'));
+    }
+  });
   document.addEventListener('click', function (e) {
     var el = e.target.closest('[data-inbound-sid]');
     if (el) window.openInbound(el.dataset.inboundSid);

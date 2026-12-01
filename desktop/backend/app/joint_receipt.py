@@ -202,6 +202,8 @@ class JointService:
         stages=[]
         for row in self.store.db.execute('SELECT * FROM joint_stage WHERE group_sid=? AND cancelled=0 ORDER BY sid',(sid,)):
             st=dict(row);st['po_id']=self.store.get_session(st['sid'])['po_id'];st['jobs']=[{k:v for k,v in j.items() if k!='snapshot_json'} for j in self.store.inbound_jobs(st['sid'])];st['can_cancel']=not any(j['status']!='rejected' for j in st['jobs']);st['total']=float(sum((quantity(r['qty']) for r in self.store.db.execute('SELECT qty FROM joint_allocation WHERE stage_sid=?',(st['sid'],))),Decimal(0)));stages.append(st)
+        for st in stages:
+            st['can_submit'] = all(j['status'] in ('rejected', 'closed_no_order') for j in st['jobs'])
         return dict(session=s,group=g,meta=meta,purchases=pos,batches=batches,rows=rows,stages=stages,warnings=list(dict.fromkeys(warnings)),totals=dict(short=float(short),over=float(over),extra=float(extra)),total=sum(r['recv'] for r in rows))
 
     def history(self,query='',kind='all'):

@@ -120,7 +120,7 @@ class PurchaseWatch:
                         sku=str(line['sku_id']);n=quantity(line['qty'])
                         if not n:continue
                         entry=actual.setdefault(sku,dict(line,recv=Decimal(0)));entry['recv']+=n
-                all_jobs += [(source,j) for j in jobs if j['status']!='rejected']
+                all_jobs += [(source,j) for j in jobs if j['status'] not in ('rejected', 'closed_no_order')]
         if not groups: problems.append('原收货记录已不存在，请核实')
         groups.sort(key=lambda g:(g['started_at'],g['source'],g['sid']))
         basis={}
@@ -247,7 +247,7 @@ class PurchaseWatch:
         current={str(b['tracking_no'] or '').strip().upper() for b in store.batches(sid) if str(b['tracking_no'] or '').strip()}
         names={id(v):k for k,v in self.stores().items()}
         for other in self.stores().values():
-            for row in other.db.execute("SELECT j.*,s.po_id,s.owner_co_id,s.auth_co_id FROM inbound_job j JOIN session s ON s.id=j.session_id WHERE j.status<>'rejected'"):
+            for row in other.db.execute("SELECT j.*,s.po_id,s.owner_co_id,s.auth_co_id FROM inbound_job j JOIN session s ON s.id=j.session_id WHERE j.status NOT IN ('rejected','closed_no_order')"):
                 j=dict(row)
                 if other is store and j['session_id']==sid:continue
                 if identity(j)!=identity(s):continue
