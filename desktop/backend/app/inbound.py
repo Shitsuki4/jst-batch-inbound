@@ -100,9 +100,8 @@ def purchase_split_rows(rows, skus):
                     "ordered_qty": str(ordered) if ordered is not None else None,
                     "received_qty": str(received) if received is not None else None,
                     "available_qty": available, "price_fields": prices,
-                    "source_digest": hashlib.sha256(json_text(r).encode("utf-8")).hexdigest(),
                     "problems": problems})
-    return sorted(out, key=lambda r: (r["sku_id"], r["poi_id"], r["source_digest"]))
+    return sorted(out, key=lambda r: (r["sku_id"], r["poi_id"]))
 
 
 def checked_allocations(rows, items, allocations):

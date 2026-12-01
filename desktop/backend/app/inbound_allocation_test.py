@@ -124,9 +124,17 @@ class AllocationTests(unittest.TestCase):
                     self.save(p)
         self.assert_no_write()
 
-    def test_stale_source_identity_price_quantity_and_raw_metadata_rejected(self):
+    def test_erp_remarks_do_not_expire_a_saved_allocation(self):
+        saved = self.save()
+        self.jst.detail_rows[0]['remark'] = '已打印标签'
+        current = self.preview()['allocation']
+        self.assertEqual(current['draft_status'], 'current')
+        self.assertEqual(current['draft_revision'], saved['revision'])
+        self.assert_no_write()
+
+    def test_stale_source_identity_price_and_quantity_rejected(self):
         for field, value in [("poi_id", "103"), ("price", "10.01"), ("qty", 6),
-                             ("in_qty", 2), ("another_cost_field", "changed")]:
+                             ("in_qty", 2), ("unit_cost", "7.50")]:
             with self.subTest(field=field):
                 self.jst.detail_rows = purchase_rows()
                 p = self.preview()
