@@ -69,4 +69,48 @@ assert.strictEqual(guessPairs([{sku_id:'A1',name:'溪木源面霜50g',plan:5,rec
 assert.strictEqual(guessPairs([{sku_id:'DF145',name:'清扬洗发水控油500g',plan:4,recv:0},{sku_id:'DF196',name:'力士洗发水炫亮500g',recv:4,extra:true}]), 'DF145>- ->DF196', 'known different brands');
 assert.strictEqual(guessPairs([{sku_id:'A1',name:'甲洗发水500ml',plan:4,recv:0},{sku_id:'B1',name:'乙洗发水500ml',recv:4,extra:true},{sku_id:'C1',name:'丙洗发水500ml',recv:4,extra:true}]), 'A1>- ->B1 ->C1', 'tie stays unpaired');
 assert.strictEqual(guessPairs([{sku_id:'H10',name:'甲洗发水500ml',plan:4,recv:0},{sku_id:'H11',name:'乙洗发水500ml',recv:4,extra:true},{sku_id:'K90',name:'丙洗发水500ml',recv:4,extra:true}]), 'H10>H11? ->K90', 'adjacent code breaks tie');
-console.log('purchase-pairs ok');
+async function testImageOperator() {
+  const painted = [];
+  const ctx = {
+    measureText: s => ({width: Array.from(s).length * 24}),
+    fillRect() {},
+    fillText: text => painted.push(text),
+  };
+  global.document = {createElement: () => ({
+    getContext: () => ctx, toBlob: done => done({}), toDataURL: () => 'data:image/png,'
+  })};
+  let state = {logged:true, user:{uname:'张三', uid:'1001'}};
+  let requests = 0;
+  global.fetch = async (path, options) => {
+    assert.strictEqual(path, '/api/state');
+    assert.strictEqual(options.cache, 'no-store');
+    requests++;
+    return {ok:true, json:async () => state};
+  };
+  async function draw(only) {
+    painted.length = 0;
+    await P.image(mask, {only});
+    return painted.join('\n');
+  }
+  const diff = await draw(true);
+  assert.ok(diff.includes('处理人：张三'));
+  assert.ok(diff.includes('DF1') && diff.includes('DF2'));
+  const notes = ['相似品仅并排参考，不合并 SKU、不抵消差异。', '仅核对 SKU 和数量；未自动确认入库。'];
+  assert.ok(notes.every(note => !diff.includes(note)));
+  state = {logged:true, user:{uname:'李四', uid:'1002'}};
+  assert.ok((await draw(true)).includes('处理人：李四'));
+  state = {logged:true, user:{uid:'1002'}};
+  assert.ok((await draw(true)).includes('处理人：1002'));
+  state = {logged:false, user:{uname:'上次登录人'}};
+  assert.ok((await draw(true)).includes('处理人：未登录'));
+  const beforeFull = requests;
+  const full = await draw(false);
+  assert.strictEqual(requests, beforeFull);
+  assert.ok(!full.includes('处理人：') && notes.every(note => full.includes(note)));
+  global.fetch = async () => { throw new Error('offline'); };
+  assert.ok((await draw(true)).includes('处理人：未获取'));
+}
+testImageOperator().then(() => console.log('purchase-pairs ok')).catch(e => {
+  console.error(e);
+  process.exitCode = 1;
+});
