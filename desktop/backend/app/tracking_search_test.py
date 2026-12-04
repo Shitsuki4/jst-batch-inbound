@@ -137,6 +137,10 @@ class TrackingSearchTests(unittest.TestCase):
             self.assertCountEqual([(r[3], r[6], r[7]) for r in table[1:]], [
                 ('A', '普通收货', 'OUT-123'), ('B', '普通收货', 'OUT-123'),
                 ('unplanned', '无采购单收货', batches['unplanned']), ('express', '快递单登记', batches['express'])])
+        date = self.f.batch['first_scan_at'][:10]
+        dated = self.f.call('/api/export?mode=range&start=' + date + '&end=' + date)
+        self.assertEqual(dated['rows'], 4)
+        self.assertFalse(self.f.call('/api/export?mode=po&value=')['ok'])
         filtered = self.f.call('/api/export?mode=po&value=' + batches['express'])
         self.assertEqual(filtered['rows'], 1)
         self.assertEqual(filtered['preview']['rows'][0][3], 'express')

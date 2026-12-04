@@ -2132,6 +2132,8 @@ class Handler(BaseHTTPRequestHandler):
     def _export(self, q):
         mode = q.get("mode", "range")
         fmt = q.get("format", "csv")
+        if mode in ("po", "tracking") and not str(q.get("value") or "").strip():
+            return self._fail("请填写采购单号或登记批次号" if mode == "po" else "请填写物流单号")
         try:
             rows = []
             for _, label, store in registration_stores():

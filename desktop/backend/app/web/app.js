@@ -2077,7 +2077,7 @@
   }
   $('#btn-export').onclick = function () {
     var m = $('input[name=exp-mode]:checked').value;
-    if (m === 'po' && !$('#exp-po').value.trim()) return toast('请填写采购单号', 'warn');
+    if (m === 'po' && !$('#exp-po').value.trim()) return toast('请填写采购单号或登记批次号', 'warn');
     if (m === 'tracking' && !$('#exp-tk').value.trim()) return toast('请填写物流单号', 'warn');
     if (m === 'range' && (!$('#exp-from').value || !$('#exp-to').value)) return toast('请选择时间范围', 'warn');
     exportNow(m);
