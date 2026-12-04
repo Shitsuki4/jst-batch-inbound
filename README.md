@@ -3,7 +3,7 @@
 面向仓库收货台的 Windows 桌面工具：扫物流单号、扫商品条码，自动对照聚水潭采购单统计实收，
 一键生成入库单；同时按物流单号自动录制开箱视频，方便售后举证。
 
-当前版本：**4.1.14**　·　[下载最新版](https://github.com/Shitsuki4/jst-batch-inbound/releases)
+当前版本：**4.1.15**　·　[下载最新版](https://github.com/Shitsuki4/jst-batch-inbound/releases)
 
 ## 功能
 
@@ -113,6 +113,11 @@ CI（[`build-desktop-exe.yml`](.github/workflows/build-desktop-exe.yml)）会构
 `desktop/sign-release.ps1`。证书只在 runner 临时目录中使用并在 job 结束前删除；PR、普通手动构建和未配置环境的发布继续使用现有未签名流程，PR job 不读取发布签名 secrets。
 
 ## 版本记录
+
+### 4.1.15
+
+- 普通收货、无采购单收货、快递单登记支持跨来源查找。同一物流单号在多个来源登记时，可按来源分别打开明细。
+- 最近收货记录包含三种登记。统一明细导出可按采购单号或登记批次号、物流单号、日期筛选；Excel 和 CSV 按商品明细逐行列出来源和登记批次号。
 
 ### 4.1.14
 

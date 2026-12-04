@@ -102,6 +102,49 @@ class TrackingSearchTests(unittest.TestCase):
         self.assertEqual(_digest(self.express_path), self.old_digest)
 
     # ---------- 记录查询 ----------
+    def test_shared_tracking_across_receipts_and_item_exports(self):
+        import csv
+        import zipfile
+        from pathlib import Path
+        from xml.etree import ElementTree
+        tracking = self.f.batch['tracking_no']
+        batches = {}
+        for source in ('unplanned', 'express'):
+            service = getattr(self.s, source.upper())
+            state = service.new('跨来源测试', tracking, owner='OWNER', auth='WAREHOUSE')
+            sid = state['session']['id']
+            batches[source] = state['session']['input_no']
+            service.store.add_qty(state['batches'][0]['id'], sid, {'sku_id': source, 'name': source}, 2)
+        result = self.f.call('/api/receipts/search?kind=tracking&q=sf-test')
+        self.assertEqual({r['source'] for r in result['rows']}, {'receipt', 'unplanned', 'express'})
+        result = self.f.call('/api/receipts/search?kind=tracking&q=sf-test&exclude=express')
+        self.assertEqual({r['source'] for r in result['rows']}, {'receipt', 'unplanned'})
+        recent = self.f.call('/api/recents')
+        self.assertTrue({'receipt', 'express', 'unplanned'} <= {r.get('source', 'receipt') for r in recent['rows']})
+
+        self.s.EXPORTS.set_root(str(Path(self.f.temp.name) / 'exports'))
+        for fmt in ('csv', 'xlsx'):
+            export = self.f.call('/api/export?mode=tracking&value=sf-test&format=' + fmt)
+            self.assertEqual(export['rows'], 4)
+            if fmt == 'csv':
+                with open(export['path'], encoding='utf-8-sig', newline='') as file:
+                    table = list(csv.reader(file))
+            else:
+                with zipfile.ZipFile(export['path']) as workbook:
+                    sheet = ElementTree.fromstring(workbook.read('xl/worksheets/sheet1.xml'))
+                    table = [[''.join(cell.itertext()) for cell in row] for row in sheet.findall('.//{*}sheetData/{*}row')]
+            self.assertEqual(table[0][-2:], ['登记来源', '登记批次号'])
+            self.assertCountEqual([(r[3], r[6], r[7]) for r in table[1:]], [
+                ('A', '普通收货', 'OUT-123'), ('B', '普通收货', 'OUT-123'),
+                ('unplanned', '无采购单收货', batches['unplanned']), ('express', '快递单登记', batches['express'])])
+        date = self.f.batch['first_scan_at'][:10]
+        dated = self.f.call('/api/export?mode=range&start=' + date + '&end=' + date)
+        self.assertEqual(dated['rows'], 4)
+        self.assertFalse(self.f.call('/api/export?mode=po&value=')['ok'])
+        filtered = self.f.call('/api/export?mode=po&value=' + batches['express'])
+        self.assertEqual(filtered['rows'], 1)
+        self.assertEqual(filtered['preview']['rows'][0][3], 'express')
+
     def test_record_query_finds_express_registration(self):
         sid = self.express_new('YT9000123456', '测试快递')
         for q in ('YT9000123456', 'yt9000123456', '9000123', '  YT9000123456  '):

@@ -1200,7 +1200,28 @@ def _matched_trackings(svc, source, text):
     return found
 
 
-def extra_history(text):
+def registration_stores():
+    yield 'receipt', '普通收货', STORE
+    for code, source, svc in _extra_sources():
+        if code in ('unplanned', 'express'):
+            yield code, tracking_search_label(source), svc.store
+
+
+def ordinary_history(text, kind):
+    matches = {}
+    if kind != 'tracking':
+        for row in STORE.find_sessions(text):
+            matches[row['id']] = row
+    if kind != 'purchase':
+        for batch in STORE.find_batches(text):
+            sid = batch['session_id']
+            if sid not in matches:
+                matches[sid] = STORE.get_session(sid)
+    return [dict(source='receipt', id=r['id'], label=r['input_no'], description='采购单 ' + str(r['po_id']),
+                 started_at=r['started_at'], state=r['state']) for r in matches.values()]
+
+
+def extra_history(text, kind='all', exclude=None):
     """记录查询：无采购单收货、快递单登记、联合收货的历史。
 
     每个来源单独查：一个来源出错（例如联合收货要先登录聚水潭）只在 errors 里说明，
@@ -1208,9 +1229,11 @@ def extra_history(text):
     """
     text=str(text or '').strip();rows=[];errors=[]
     for code,source,svc in _extra_sources():
+        if code == exclude:
+            continue
         try:
             hits=_matched_trackings(svc,source,text) if text else {}
-            for r in svc.history(text):
+            for r in (svc.history(text) if kind == 'all' else svc.history(text, kind)):
                 matched=hits.get(r['id'],[])
                 parts=[]
                 if code=='unplanned':parts.append('无采购单登记 · '+str(r.get('po_id') or '未补采购单'))
@@ -1694,10 +1717,22 @@ class Handler(BaseHTTPRequestHandler):
                     return self._fail('接口不存在',code=404)
             except Exception as e: return self._fail(str(e))
 
-        if path == '/api/receipts/extra-history':
+        if path in ('/api/receipts/extra-history', '/api/receipts/search'):
             try:
                 with state_lock:
-                    return self._ok(**extra_history(q.get('q','')))
+                    text = q.get('q', '').strip()
+                    if path.endswith('/search'):
+                        if not text:
+                            return self._ok(rows=[], errors=[])
+                        kind = q.get('kind', 'all')
+                        result = extra_history(text, kind, q.get('exclude'))
+                        if q.get('exclude') != 'receipt':
+                            try:
+                                result['rows'] = ordinary_history(text, kind) + result['rows']
+                            except Exception as exc:
+                                result['errors'].append('普通收货：' + str(exc))
+                        return self._ok(**result)
+                    return self._ok(**extra_history(text))
             except Exception as e:return self._fail(str(e))
         if path.startswith('/api/joint/'):
             try:
@@ -1946,7 +1981,20 @@ class Handler(BaseHTTPRequestHandler):
                 p["progress"] = STORE.progress(r["id"])
                 p["round_progress"] = STORE.receiving_round(r["id"])["progress"]
                 out.append(p)
-            return self._ok(rows=out)
+            errors = []
+            for source, label, svc in _extra_sources():
+                if source == 'joint':
+                    continue
+                try:
+                    for row in svc.store.recent_sessions(30):
+                        out.append(dict(source=source, id=row['id'], label=row['input_no'],
+                                        description=tracking_search_label(label), state=row['state'],
+                                        started_at=row['started_at']))
+                except Exception as exc:
+                    errors.append(tracking_search_label(label) + '：' + str(exc))
+            out.sort(key=lambda row: (row['started_at'] or '', row['id']), reverse=True)
+            out.sort(key=lambda row: (row['state'] == 'closed', row['state'] == 'paused'))
+            return self._ok(rows=out[:30], errors=errors)
 
         if path == "/api/session/detail":
             """点进一张收货单：两段式数据（分物流单号明细 + 汇总差异）"""
@@ -2084,8 +2132,12 @@ class Handler(BaseHTTPRequestHandler):
     def _export(self, q):
         mode = q.get("mode", "range")
         fmt = q.get("format", "csv")
+        if mode in ("po", "tracking") and not str(q.get("value") or "").strip():
+            return self._fail("请填写采购单号或登记批次号" if mode == "po" else "请填写物流单号")
         try:
-            rows = STORE.export_rows(mode, q.get("value", ""), q.get("start", ""), q.get("end", ""))
+            rows = []
+            for _, label, store in registration_stores():
+                rows.extend(store.export_rows(mode, q.get("value", ""), q.get("start", ""), q.get("end", ""), label))
         except Exception as e:
             log("export fail: %s" % e)
             return self._fail("导出数据读取失败：%s" % e, error_code="E-DATA-1006")
@@ -2096,14 +2148,14 @@ class Handler(BaseHTTPRequestHandler):
         tag = {"po": "采购单%s" % q.get("value", ""), "tracking": "物流单%s" % q.get("value", ""),
                "range": "%s至%s" % (q.get("start", ""), q.get("end", ""))}.get(mode, "全部")
         base = "收货明细_%s_%s" % (tag, stamp)
-        cols = ["采购单号", "对应物流单号", "扫描时间", "商品编码", "商品名称", "数量"]
+        cols = ["采购单号", "对应物流单号", "扫描时间", "商品编码", "商品名称", "数量", "登记来源", "登记批次号"]
         # 数据已在锁内取完；写导出文件是本地慢 I/O，放到锁外。
         with unlocked("export-file"):
             try:
                 path = EXPORTS.target(safe_filename(base + (".xlsx" if fmt == "xlsx" else ".csv")), "收货明细")
                 if fmt == "xlsx":
                     # 物流单号、商品编码按文字写，Excel 打开不变科学计数
-                    xlsx.write_xlsx(path, "收货明细", cols, rows, text_cols=[0, 1, 3])
+                    xlsx.write_xlsx(path, "收货明细", cols, rows, text_cols=[0, 1, 3, 7])
                 else:
                     with open(path, "w", encoding="utf-8-sig", newline="") as f:
                         w = csv.writer(f)

@@ -10,7 +10,19 @@ async function run(fn){if(busy)return;busy=true;window.ReceivingDesk?.setBusy(tr
 function action(a,extra={}){return api('/api/joint/action',{action:a,sid:state?.session.id,revision:state?.meta.revision,batch_id:bid,...extra});}
 async function mutate(a,extra={}){const d=await action(a,extra);if(d.selection_required)return d;state=d;if(d.current_batch)bid=d.current_batch;render();return d;}
 async function load(id){state=await api('/api/joint/state?sid='+id);render();window.dispatchEvent(new CustomEvent('native-receipt',{detail:{kind:'stop'}}));}
-async function history(){if(!historyOpen)return;const seq=++historySeq,d=await api('/api/joint/history?kind='+historyKind+'&q='+encodeURIComponent($(historyKind==='tracking'?'tracking-query':'query').value));if(!historyOpen||seq!==historySeq)return;$('history').innerHTML=d.rows.map(r=>'<div class="history-row"><button data-open="'+r.id+'">'+e(r.input_no)+'</button><span>母单 '+e(r.mother)+' · 采购 '+r.po_ids.map(e).join('、')+'<br>'+e(r.started_at)+' · '+r.tracking_count+' 单 / '+num(r.total)+' 件 · '+(r.state==='closed'?'已结单 / 实收只读':'可继续收货')+'</span><button data-summary="'+r.id+'">汇总对单</button></div>').join('')||'<p>暂无符合条件的联合批次</p>';}
+async function history() {
+  if (!historyOpen) return;
+  const seq = ++historySeq;
+  const query = $(historyKind === 'tracking' ? 'tracking-query' : 'query').value.trim();
+  const params = new URLSearchParams({kind: historyKind, q: query});
+  const local = api('/api/joint/history?' + params).catch(err => ({rows: [], errors: [err.message]}));
+  const foreign = query ? api('/api/receipts/search?' + params + '&exclude=' + 'joint')
+    .catch(err => ({rows: [], errors: [err.message]})) : {rows: []};
+  const [d, others] = await Promise.all([local, foreign]);
+  if (!historyOpen || seq !== historySeq) return;
+  const localHTML = d.rows.map(r=>'<div class="history-row"><button data-open="'+r.id+'">'+e(r.input_no)+'</button><span>母单 '+e(r.mother)+' · 采购 '+r.po_ids.map(e).join('、')+'<br>'+e(r.started_at)+' · '+r.tracking_count+' 单 / '+num(r.total)+' 件 · '+(r.state==='closed'?'已结单 / 实收只读':'可继续收货')+'</span><button data-summary="'+r.id+'">汇总对单</button></div>').join('');
+  $('history').innerHTML = (localHTML + RegistrationHistory.html(others.rows, [...(d.errors || []), ...(others.errors || [])])) || '<p>暂无符合条件的记录</p>';
+}
 // 4.1.8：和「有采购单收货」同一套进度卡 + 商品表（ReceivingSummary），多一列采购来源
 function fullTable(rows){if(window.ReceivingSummary)return ReceivingSummary.panel(rows.map(r=>Object.assign({},r,r.kind==='extra'?{reason:'组外 '+num(r.recv)}:{})),{linked:true,title:'整票收货进度 · 合计应收 / 整票实收',planTitle:'合计应收',recvTitle:'整票实收',extraCol:{title:'采购来源',cell:r=>(r.sources||[]).map(p=>e(p.po_id)+'：'+num(p.plan)).join('<br>')||'组外'}});return fullTableLegacy(rows);}
 function fullTableLegacy(rows){return '<table class="joint-summary"><thead><tr><th>编码 / 名称</th><th>合计应收</th><th>整票实收</th><th>差异</th><th>采购来源</th></tr></thead><tbody>'+rows.map(r=>'<tr class="'+e(r.kind)+'"><td>'+e(r.name)+'<br><small>'+e(r.sku_id)+'</small></td><td class="qty">'+num(r.plan)+'</td><td class="qty">'+num(r.recv)+'</td><td class="qty">'+(r.kind==='extra'?'组外 '+num(r.recv):r.delta==null?'待核实':r.delta===0?'收齐':r.delta<0?'少 '+num(-r.delta):'多 '+num(r.delta))+'</td><td>'+r.sources.map(p=>e(p.po_id)+'：'+num(p.plan)).join('<br>')+'</td></tr>').join('')+'</tbody></table>';}
