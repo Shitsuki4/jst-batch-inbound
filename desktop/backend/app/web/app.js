@@ -251,6 +251,8 @@
     reload();
     window.ReceivingWorkspace?.show(document.querySelector(".view.active")?.dataset.view);
     if (warning) toast(warning, "warn");
+    var sid = new URLSearchParams(location.search).get('receipt_sid');
+    if (sid) showReceiptDetail(sid);
   }
 
   function lgTip(msg, bad) {
@@ -1784,17 +1786,24 @@
         }).join('') + '</tr>'; }).join('') + '</tbody></table></details>';
   }
 
-  function extraHistoryHTML(rows,errors){
-    var labels={unplanned:'无采购单收货',express:'快递单登记',joint:'联合收货'},states={active:'收货中',paused:'已挂起',closed:'已结束'};
-    var html=(rows||[]).map(function(r){
-      var tks=(r.trackings||[]).map(function(t){return '<span>物流单号 <strong>'+esc(t.tracking_no)+'</strong>'+(t.first_scan_at?' · 首次扫描 '+esc(t.first_scan_at):'')+' · '+esc(t.total)+' 件</span>';}).join('');
-      return '<div class="q-block"><div class="q-title">'+esc(r.label)+'<span class="chip">'+esc(labels[r.source]||'')+'</span>'+(r.state?'<span class="chip'+(r.state==='closed'?' bad':'')+'">'+esc(states[r.state]||r.state)+'</span>':'')+'</div>'
-        +'<p>'+esc(r.description)+(r.started_at?' · 开始 '+esc(r.started_at):'')+'</p>'
-        +(tks?'<div class="q-kv">'+tks+'</div>':'')
-        +'<a class="btn btn-primary" href="/'+(r.source==='joint'?'joint':r.source==='express'?'express':'unplanned')+'.html?sid='+Number(r.id)+'">查看明细 / 继续收货'+(r.source==='joint'?' / 汇总对单':'')+'</a></div>';
-    }).join('');
-    return html+(errors||[]).map(function(e){return '<p class="error">其他收货来源查询失败：'+esc(e)+'</p>';}).join('');
-  }
+  var extraHistoryHTML = window.RegistrationHistory.html;
+  var registrationSearchSeq = 0;
+  $('#registration-search').onsubmit = async function (event) {
+    event.preventDefault();
+    var seq = ++registrationSearchSeq;
+    var keyword = $('#registration-keyword').value.trim();
+    var out = $('#registration-results');
+    out.textContent = '';
+    if (!keyword) return;
+    try {
+      var result = await api('/api/receipts/search?q=' + encodeURIComponent(keyword));
+      if (seq !== registrationSearchSeq) return;
+      if (!result.ok) throw Error(result.msg);
+      out.innerHTML = extraHistoryHTML(result.rows, result.errors) || '<p>暂无符合条件的记录</p>';
+    } catch (err) {
+      if (seq === registrationSearchSeq) out.textContent = err.message;
+    }
+  };
   function runPoQuery() {
     if(document.querySelector('.qty-saving,.qty-save-error,.qty-unsaved'))return toast('请先保存当前数量，失败时可按Enter重试','warn');
     lastQ = 'po';
@@ -1940,6 +1949,7 @@
       if (!r.ok) return;
       $('#recent-out').innerHTML = r.rows.length
         ? r.rows.map(function (s) {
+          if (s.source) return extraHistoryHTML([s]);
           var stTag = s.state === 'active' ? '收货中' : (s.state === 'paused' ? '已挂起' : '已结束');
           var stCls = s.state === 'closed' ? ' bad' : '';
           var pr = s.round_progress || { plan: null, recv: (s.progress || {}).recv || 0 };
@@ -1958,6 +1968,7 @@
             + '</div></div>';
         }).join('')
         : '<div class="empty">暂无记录</div>';
+      if (r.errors?.length) $('#recent-out').insertAdjacentHTML('beforeend', extraHistoryHTML([], r.errors));
     });
   }
 
@@ -2154,7 +2165,12 @@
     }catch(err){toast(err.message,'err');}finally{stateEpoch++;}
   }
 
-  window.ReceivingApp = { navigate: switchTab, canNavigate: navigationReady,
+  function showReceiptDetail(sid) {
+    if (!/^\d+$/.test(sid) || !navigationReady()) return;
+    switchTab('query');
+    openSessionDetail(Number(sid));
+  }
+  window.ReceivingApp = { showReceiptDetail: showReceiptDetail, navigate: switchTab, canNavigate: navigationReady,
     isBusy: function () { return !!(pending || scanQueued || window.ReceiptCopy?.isBusy() || writesPending || poRefreshing || pauseReportBusy || finishBusy || window.ProductPicker?.isOpen() || window.ReceivingWorkspace?.busy()); } };
   document.addEventListener('settings:saved', function (ev) {
     S.settings = Object.assign(S.settings || {}, ev.detail);

@@ -947,9 +947,9 @@ class Store(object):
         return [dict(r) for r in rows]
 
     # ---------------- 导出 ----------------
-    def export_rows(self, mode, value="", start="", end=""):
-        """返回严格 6 列的行数据。"""
-        sql = ("SELECT s.po_id, b.tracking_no, b.first_scan_at, l.sku_id, l.name, l.qty "
+    def export_rows(self, mode, value="", start="", end="", source_label=None):
+        """每个物流单内的商品一行；跨来源导出附带来源和登记批次。"""
+        sql = ("SELECT s.po_id, s.input_no, b.tracking_no, b.first_scan_at, l.sku_id, l.name, l.qty "
                "FROM line l JOIN batch b ON b.id=l.batch_id JOIN session s ON s.id=l.session_id ")
         if mode == "po":
             sql += "WHERE s.po_id=? OR s.outer_po_id=? OR s.input_no=? ORDER BY b.id, l.id"
@@ -968,6 +968,8 @@ class Store(object):
         for r in rows:
             out.append([r["po_id"], r["tracking_no"], r["first_scan_at"],
                         r["sku_id"], r["name"], _fmt_num(r["qty"])])
+            if source_label is not None:
+                out[-1].extend([source_label, r["input_no"]])
         return out
 
 

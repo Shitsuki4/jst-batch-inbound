@@ -189,7 +189,7 @@ def main():
             show("export %s/%s" % (mode, fmt), r)
             assert r["ok"], r
             preview = r["preview"]
-            assert preview["cols"] == ["采购单号", "对应物流单号", "扫描时间", "商品编码", "商品名称", "数量"], preview["cols"]
+            assert preview["cols"] == ["采购单号", "对应物流单号", "扫描时间", "商品编码", "商品名称", "数量", "登记来源", "登记批次号"], preview["cols"]
             print("      行数=%d 首行=%s" % (r["rows"], preview["rows"][0]))
 
     print("== 结束采购单 ==")
