@@ -1,9 +1,12 @@
 # -*- coding: utf-8 -*-
 """盘点离线回归，绝不访问聚水潭。"""
 import copy
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import json
 import os
 import tempfile
+from threading import Event
 import unittest
 from urllib.parse import parse_qs, urlparse
 from unittest.mock import patch
@@ -12,6 +15,7 @@ from inbound import InboundService, InboundError
 from inbound_test import FakeJst as InboundFake
 from jst import CallbackRejected, JstClient
 from store import Store
+from statelock import STATE_LOCK
 
 
 class StockFake(InboundFake):
@@ -100,6 +104,45 @@ class InventoryTests(unittest.TestCase):
     def test_positive_one_only_selected_bin(self):
         p=self.preview();j=self.svc.submit(p['token']);self.assertEqual(j['status'],'verified')
         self.assertEqual([r['qty'] for r in self.client.stock],[11,7,5]);self.assertEqual(json.loads(self.client.writes[0][0]),[{'PackItemId':'11','RQty':11}])
+
+    def test_two_previews_of_same_inventory_cannot_overwrite(self):
+        first = self.preview(value="1")
+        second = self.preview(value="2")
+        read_baseline, other_request = Event(), Event()
+        callback, released = self.client.callback, STATE_LOCK.released
+
+        def delayed_callback(url, method, args, **kwargs):
+            result = callback(url, method, args, **kwargs)
+            if method == "LoadDataToJSON" and not read_baseline.is_set():
+                read_baseline.set()
+                self.assertTrue(other_request.wait(5))
+            return result
+
+        @contextmanager
+        def observe_wait(reason):
+            with released(reason) as freed:
+                if reason.startswith("wait:"):
+                    other_request.set()
+                yield freed
+
+        def submit(job):
+            try:
+                with STATE_LOCK:
+                    return self.svc.submit(job["token"])
+            finally:
+                if job == second:
+                    other_request.set()
+
+        with patch.object(self.client, "callback", delayed_callback), patch.object(STATE_LOCK, "released", observe_wait):
+            with ThreadPoolExecutor(2) as pool:
+                saved = pool.submit(submit, first)
+                self.assertTrue(read_baseline.wait(5))
+                stale = pool.submit(submit, second)
+                self.assertEqual(saved.result(timeout=10)["status"], "verified")
+                with self.assertRaisesRegex(InventoryError, "库存已变化"):
+                    stale.result(timeout=10)
+        self.assertEqual(self.client.stock[0]["qty"], 11)
+        self.assertEqual(len(self.client.writes), 1)
     def test_negative_one_and_absolute_zero(self):
         j=self.svc.submit(self.preview(value='-1')['token']);self.assertEqual(j['snapshot']['target_qty'],'9')
         j=self.svc.submit(self.preview(mode='set',value='0',expected_qty='9')['token']);self.assertEqual(self.client.stock[0]['qty'],0)

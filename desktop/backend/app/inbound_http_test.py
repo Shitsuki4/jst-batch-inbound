@@ -71,6 +71,15 @@ class HTTPTests(unittest.TestCase):
     def setUp(self): self.f = Fixture()
     def tearDown(self): self.f.close()
 
+    def test_tracking_scan_does_not_fall_back_from_a_deleted_order(self):
+        store = self.f.server.STORE
+        stale = store.open_session("STALE", "STALE", "po_id", {}, [])
+        store.del_session(stale)
+        store.activate_session(self.f.sid)
+        result = self.f.call("/api/tracking/scan", {"sid": stale, "tracking_no": "FROM-STALE-ORDER"})
+        self.assertFalse(result["ok"])
+        self.assertEqual(len(store.batches(self.f.sid)), 1)
+
     def payload(self):
         r = self.f.call('/api/inbound/preview?sid=%s&wh_id=1' % self.f.sid)
         self.assertTrue(r['ok'])

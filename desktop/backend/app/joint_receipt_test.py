@@ -4,6 +4,7 @@ from joint_receipt import JointService
 from inbound_test import FakeJst
 from inbound import InboundError
 from jst import CallbackRejected
+from statelock import STATE_LOCK
 
 class JointFake(FakeJst):
     def __init__(self):
@@ -44,6 +45,51 @@ class JointTest(unittest.TestCase):
         self.batch('123-1');old=self.bid;self.batch('123-1');self.assertEqual(old,self.bid)
         sid=self.s.new(dict(purchase_nos=['1'],mother='OTHER',confirmed=True))['session']['id']
         with self.assertRaises(ValueError):self.s.mutate('tracking',dict(sid=sid,revision=0,tracking_no='123-1',confirmed=True))
+        self.batch('SF-Case')
+        with self.assertRaisesRegex(ValueError, '另一个联合批次'):
+            self.s.mutate('tracking', dict(sid=sid, revision=0, tracking_no='sf-case', confirmed=True))
+
+    def test_joint_uses_purchase_catalog_scope(self):
+        self.batch('SF1')
+        self.assertEqual(self.s.receipt.catalog_scope(self.sid), {'owner':'OWNER', 'auth':'WAREHOUSE'})
+        self.assertEqual([r['sku_id'] for r in self.change('resolve', code='A')['candidates']], ['A'])
+
+    def test_allocation_rechecks_revision_after_erp_read(self):
+        self.batch('SF1')
+        self.add('A', 1)
+        original = self.j.fetch_detail
+
+        def interleave(*args):
+            self.j.fetch_detail = original
+            with STATE_LOCK:
+                self.plan()
+            return original(*args)
+
+        self.j.fetch_detail = interleave
+        with STATE_LOCK, self.assertRaisesRegex(ValueError, '联合批次已变化'):
+            self.plan()
+        state = self.s.state(self.sid)
+        self.assertEqual(len(state['stages']), 1)
+        self.assertEqual(state['batches'][0]['lines'][0]['available'], 0)
+
+    def test_cancel_during_create_preflight_blocks_erp_write(self):
+        self.batch('SF1')
+        self.add('A', 1)
+        stage = self.plan()['stages'][0]
+        preview = self.s.inbound.preview(stage['sid'], '3')
+        original = self.j.item_search
+
+        def cancel(*args, **kwargs):
+            self.j.item_search = original
+            with STATE_LOCK:
+                self.change('cancel', stage_sid=stage['sid'])
+            return original(*args, **kwargs)
+
+        self.j.item_search = cancel
+        with STATE_LOCK, self.assertRaisesRegex(InboundError, '已变化'):
+            self.s.inbound.create(stage['sid'], preview['fingerprint'], '3', mode=stage['mode'])
+        self.assertEqual(self.j.creates, 0)
+        self.assertEqual(self.s.state(self.sid)['batches'][0]['lines'][0]['available'], 1)
     def test_identity_and_owner_isolation(self):
         self.j.coid='OTHER'
         with self.assertRaises(ValueError):self.s.state(self.sid)

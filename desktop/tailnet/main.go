@@ -106,12 +106,14 @@ func main() {
 	defer srv.Close()
 
 	// 父进程退出时 stdin 会被关掉：跟着退出。
-	go func() {
-		io.Copy(io.Discard, os.Stdin)
-		closing.Store(true)
-		srv.Close()
-		os.Exit(0)
-	}()
+	if !*logout {
+		go func() {
+			io.Copy(io.Discard, os.Stdin)
+			closing.Store(true)
+			srv.Close()
+			os.Exit(0)
+		}()
+	}
 
 	if err := srv.Start(); err != nil {
 		fail("Tailscale 启动失败：" + err.Error())

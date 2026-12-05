@@ -26,7 +26,9 @@ def emit(s,kind,payload):
 # 特殊收货模块：业务接口 → 录像来源（与 native-receipt.js 的 source 保持一致）。
 DESK_SOURCES={'/api/unplanned/action':'无采购单','/api/joint/action':'联合','/api/express/action':'快递单'}
 def video_store(s,source):
- return {'普通':s.STORE,'无采购单':s.UNPLANNED.store,'联合':s.JOINT.store,'快递单':s.EXPRESS.store}[source]
+ if source=='普通':return s.STORE
+ service={'无采购单':'UNPLANNED','联合':'JOINT','快递单':'EXPRESS'}[source]
+ return getattr(s,service).store
 def video_context(s,source,sid,bid):
  """Authoritative local context; no caller-supplied path, purchase or quantity."""
  store=video_store(s,source);d=store.db;sid=int(sid);bid=int(bid)
@@ -205,7 +207,7 @@ def install(s):
      batch=kw['batch'];emit_tracking(s,'普通',batch['session_id'],batch['id'],not kw.get('created',True))
     if p in DESK_SOURCES and a in ('new','tracking') and kw.get('current_batch'):
      emit_tracking(s,DESK_SOURCES[p],kw['session']['id'],kw['current_batch'])
-    if p=='/api/unplanned/action' and a in ('match','refresh') and kw.get('session'):
+    if p=='/api/unplanned/action' and a in ('match','match_commit','refresh') and kw.get('session'):
      sid=kw['session']['id']
      contexts=[video_context(s,'无采购单',sid,row['id']) for row in kw.get('batches',[])]
      emit(s,'association',{'contexts':contexts})
@@ -218,10 +220,16 @@ def install(s):
      rows=d.execute('SELECT sid,bid,MAX(id) last_id FROM scan_audit WHERE id>?'+excl+' GROUP BY sid,bid ORDER BY last_id',[before]+params).fetchall()
      for row in rows:emit(s,'item',{'context':video_context(s,source,row['sid'],row['bid'])})
     if p=='/api/batch/rename' or (p in DESK_SOURCES and a=='rename'):on_rename(s,p,b)
-    if p=='/api/batch/del' or (p in DESK_SOURCES and a=='delete_batch'):emit(s,'stop',{'reason':'物流记录修改，请重新确认物流'})
+    if p=='/api/batch/del' or (p in DESK_SOURCES and a=='delete_batch'):
+     link=recording_link(s);source=DESK_SOURCES.get(p,'普通')
+     if link is False or (link and link[0]==source and link[2]==str(b.get('batch_id'))):
+      emit(s,'stop',{'reason':'物流记录修改，请重新确认物流'})
     if p in ('/api/session/pause','/api/session/pause-report','/api/session/close','/api/logout'):emit(s,'stop',{'reason':p})
     if p=='/api/session/del' and recording_session(s,getattr(h,'_deleted_session',None)):emit(s,'stop',{'reason':'本地收货批次已删除'})
-    if p in DESK_SOURCES and a in ('close_session','delete_session'):emit(s,'stop',{'reason':'本地收货批次已结单 / 删除'})
+    if p in DESK_SOURCES and a in ('close_session','delete_session'):
+     link=recording_link(s)
+     if link is False or (link and link[:2]==(DESK_SOURCES[p],str(b.get('sid')))):
+      emit(s,'stop',{'reason':'本地收货批次已结单 / 删除'})
    except Exception as e:
     # A committed business write must not be reported as failed (a retry could double-count).
     kw['native_warning']='收货结果已保留，但录像关联失败，请先停录并核对：'+str(e)

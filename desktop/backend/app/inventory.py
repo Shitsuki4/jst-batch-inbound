@@ -268,9 +268,10 @@ class InventoryService:
         return [self.get(r["token"], review=review) for r in rows]
 
     def submit(self, token):
-        # 同一 token 的提交 / 回读串行：远程调用在 state_lock 外，必须防止并发重复写入。
-        with keyed(("inventory", token)):
-            return self._submit(token)
+        snap = self.get(token)["snapshot"]
+        with keyed(("inventory-row", snap["owner"], snap["auth"], snap["pack_item_id"])):
+            with keyed(("inventory", token)):
+                return self._submit(token)
 
     def _submit(self, token):
         job = self.get(token)

@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from datetime import datetime
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import exportfiles  # noqa: E402
@@ -39,6 +40,17 @@ class ExportDirTests(unittest.TestCase):
         self.assertEqual(category_of('diagnostic-20261103.zip'), '诊断包')
         self.assertEqual(category_of('unplanned-receipt.csv'), '无采购单收货')
         self.assertEqual(category_of('whatever.bin'), exportfiles.OTHER)
+
+    def test_overlapping_exports_keep_distinct_files_and_extension(self):
+        name = "物流单_" + "A" * 170 + ".xlsx"
+        with self.ex.output(name) as (first, file1):
+            with self.ex.output(name) as (second, file2):
+                Path(file2).write_bytes(b"new")
+            Path(file1).write_bytes(b"old")
+        self.assertNotEqual(first, second)
+        self.assertEqual(Path(first).suffix, ".xlsx")
+        self.assertEqual(Path(second).read_bytes(), b"new")
+        self.assertEqual(Path(first).read_bytes(), b"old")
 
     def test_same_name_never_overwrites(self):
         at = datetime(2026, 11, 3)

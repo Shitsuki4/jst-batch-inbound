@@ -116,6 +116,7 @@
     if (unresolved) h += '<p class="inbound-warning">有尚未核对完成的记录，必须先处理原单，不能再次开单。</p>';
     if (jobs.length) h += '<h3>入库生成记录</h3>' + jobs.map(function (j) {
       var completed = j.status === 'complete', rejected = j.status === 'rejected' || j.status === 'closed_no_order';
+      var needsTracking = completed && j.io_id && !j.tracking_tagged;
       return '<div class="inbound-job"><b>' + (j.io_id ? '入库单 ' + esc(j.io_id) : (j.status === 'closed_no_order' ? '已人工结案 · ERP查无原单' : rejected ? '创建被拒绝' : '创建结果待核实'))
         + '</b><span class="chip">' + (completed ? '实收核对完成' : (rejected ? '未生成，可重新预览' : (j.io_id ? '待继续完成' : '禁止重复开单'))) + '</span>'
         + '<div>' + esc(j.created_at) + (j.warehouse ? ' · 入库仓库：' + esc(j.warehouse.name) : ' · 旧版记录：沿用原单仓库') + '</div>'
@@ -123,8 +124,8 @@
         + (j.error ? '<p class="inbound-warning">' + esc(j.error) + '</p>' : '')
         + (!completed && !rejected && !j.io_id ? '<p>请先在聚水潭按该采购单核查；仅可关联原空草稿或数量完全一致的原单，不能另建一张。</p>'
           + '<label>原入库单号 <input class="input inbound-bind-id" data-job="' + j.id + '" inputmode="numeric" placeholder="聚水潭 io_id"></label>' : '')
-        + (!completed && !rejected ? '<button class="btn btn-ghost inbound-resume" data-job="' + j.id + '" data-bind="' + (!j.io_id ? '1' : '0') + '">'
-          + (j.io_id ? '继续完成原单（不重建）' : '确认关联原单并核对') + '</button>' : '')
+        + ((!completed && !rejected) || needsTracking ? '<button class="btn btn-ghost inbound-resume" data-job="' + j.id + '" data-bind="' + (!j.io_id ? '1' : '0') + '">'
+          + (needsTracking ? '核对原单物流备注' : j.io_id ? '继续完成原单（不重建）' : '确认关联原单并核对') + '</button>' : '')
         + (window.InboundReconcile ? InboundReconcile.button(j, 'receipt', sid) + InboundReconcile.history(j) : '') + '</div>';
     }).join('');
     dialog.querySelector('.inbound-content').innerHTML = h;

@@ -97,6 +97,7 @@ CREATE TABLE IF NOT EXISTS inbound_job (
     login_co_id TEXT NOT NULL,
     status TEXT NOT NULL,
     io_id TEXT NOT NULL DEFAULT '',
+    tracking_tagged INTEGER NOT NULL DEFAULT 0,
     error TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -250,6 +251,11 @@ class Store(object):
         migrate(self)
         from native_bridge import migrate as native_migrate
         native_migrate(self)
+        with self.db:
+            self.db.execute(
+                "UPDATE inbound_job SET status='unknown',error=?,updated_at=? "
+                "WHERE status='creating' AND COALESCE(io_id,'')=''",
+                ("程序在收到聚水潭单号前中断，请核查原请求", now_str()))
 
     def get_inbound(self, job_id):
         r = self.db.execute("SELECT * FROM inbound_job WHERE id=?", (job_id,)).fetchone()
@@ -262,7 +268,7 @@ class Store(object):
 
     def inbound_jobs(self, sid):
         rows = self.db.execute(
-            "SELECT id,session_id,status,io_id,error,created_at,updated_at,snapshot_json FROM inbound_job "
+            "SELECT id,session_id,status,io_id,error,created_at,updated_at,snapshot_json,tracking_tagged FROM inbound_job "
             "WHERE session_id=? ORDER BY id DESC", (sid,)).fetchall()
         return [self._inbound_closure(dict(r)) for r in rows]
 
@@ -343,6 +349,9 @@ class Store(object):
                 self.db.execute("DELETE FROM client_op WHERE created_at < datetime('now','localtime','-30 days')")
         except sqlite3.Error:
             pass
+        if "tracking_tagged" not in {r["name"] for r in self.db.execute("PRAGMA table_info(inbound_job)")}:
+            with self.db:
+                self.db.execute("ALTER TABLE inbound_job ADD COLUMN tracking_tagged INTEGER NOT NULL DEFAULT 0")
         cols = {r["name"] for r in self.db.execute("PRAGMA table_info(inbound_batch)")}
         if "line_scoped" not in cols:
             self.db.execute("ALTER TABLE inbound_batch ADD COLUMN line_scoped INTEGER NOT NULL DEFAULT 0")
@@ -681,6 +690,8 @@ class Store(object):
             r = self.db.execute("SELECT * FROM line WHERE batch_id=? AND key=?", (batch_id, key)).fetchone()
             if r:
                 q = float(r["qty"]) + step
+                if q > MAX_QTY:
+                    raise ValueError(QTY_ERROR)
                 if q <= 0:
                     q = 0
                 self.db.execute("UPDATE line SET qty=?, updated_at=? WHERE id=?", (q, now, r["id"]))

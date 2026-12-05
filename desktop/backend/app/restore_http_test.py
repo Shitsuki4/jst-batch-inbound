@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Restore HTTP wiring: confirm gate, pre-restore backup, write block while staged, cancel."""
 import json
+from concurrent.futures import ThreadPoolExecutor
 import os
 import sqlite3
 import tempfile
@@ -44,6 +45,30 @@ class RestoreHttpTest(unittest.TestCase):
 
     def tearDown(self):
         self.call('/api/restore/cancel', {})
+
+    def test_scan_waiting_for_restore_lock_is_rejected(self):
+        staging, scan_waiting = threading.Event(), threading.Event()
+        preview, acquire = restore.preview_source, server.state_lock.acquire
+        sid = server.STORE.open_session("P", "P", "po_id", {}, [])
+
+        def wait_for_scan(*args):
+            staging.set()
+            self.assertTrue(scan_waiting.wait(5))
+            return preview(*args)
+
+        def observe_lock(*args, **kwargs):
+            if staging.is_set() and not server.state_lock.held():
+                scan_waiting.set()
+            return acquire(*args, **kwargs)
+
+        with mock.patch.object(restore, "preview_source", wait_for_scan), mock.patch.object(server.state_lock, "acquire", observe_lock):
+            with ThreadPoolExecutor(2) as pool:
+                prepare = pool.submit(self.call, "/api/restore/stage", {"id": self.bid, "confirm": "恢复"})
+                self.assertTrue(staging.wait(5))
+                scan = pool.submit(self.call, "/api/tracking/scan", {"sid": sid, "tracking_no": "QUEUED"})
+                self.assertTrue(prepare.result(timeout=10)["pending"])
+                self.assertFalse(scan.result(timeout=10)["ok"])
+        self.assertFalse(server.STORE.batches(sid))
 
     def make_zip(self, name):
         path = os.path.join(_TMP.name, name)

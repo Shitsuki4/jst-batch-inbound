@@ -535,6 +535,40 @@ class InboundWireTests(unittest.TestCase):
 
 
 class SplitDeliveryTests(InboundTests):
+    def test_restart_before_remark_resume_uses_original_draft(self):
+        class Interrupted(BaseException):
+            pass
+
+        self.add(self.b1, 'A', 1)
+        with patch.object(PurchaseInAPI, "tag_remark", side_effect=Interrupted):
+            with self.assertRaises(Interrupted):
+                self.generate()
+        self.st.db.close()
+        self.st = Store(self.path)
+        self.svc = InboundService(self.st, self.jst)
+        job = self.st.inbound_jobs(self.sid)[0]
+        self.assertEqual(job["status"], "pending")
+        result = self.svc.resume(job["id"])
+        self.assertEqual(result["status"], "complete")
+        self.assertEqual(result["io_id"], job["io_id"])
+        self.assertIn("SF001", self.jst.docs[result["io_id"]]["head"]["remark"])
+        self.assertEqual(self.jst.creates, 1)
+
+    def test_restart_with_no_create_result_becomes_manually_reviewable(self):
+        class Interrupted(BaseException):
+            pass
+
+        self.add(self.b1, 'A', 1)
+        with patch.object(PurchaseInAPI, "create", side_effect=Interrupted):
+            with self.assertRaises(Interrupted):
+                self.generate()
+        self.st.db.close()
+        self.st = Store(self.path)
+        job = self.st.inbound_jobs(self.sid)[0]
+        self.assertEqual(job["status"], "unknown")
+        self.assertEqual(self.jst.creates, 0)
+        self.st.close_unknown_inbound(job["id"], {"result": "erp_not_created"})
+        self.assertEqual(self.st.inbound_jobs(self.sid)[0]["status"], "closed_no_order")
     # ---- 4.1.8 分批到货：物流单号写进备注，开单前到聚水潭核对其他电脑开过的单
     def test_remark_gets_tracking_and_keeps_original(self):
         self.add(self.b1, 'A', 2)
@@ -774,6 +808,8 @@ class SplitDeliveryTests(InboundTests):
         from inbound import PurchaseInAPI as P
         self.assertEqual(P.remark_tracking('客户备注 物流单号: SF1、yt2，JD3（收货小助手 #4）'), {'SF1', 'YT2', 'JD3'})
         self.assertEqual(P.remark_tracking('普通备注 SF1'), set())
+        self.assertEqual(P.remark_tracking(P.remark_text(['SF1'], 1) + ' ' + P.remark_text(['SF2'], 2)),
+                         {'SF1', 'SF2'})
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

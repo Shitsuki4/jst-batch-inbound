@@ -27,6 +27,10 @@ class JointInbound(InboundService):
         super().__init__(service.store, service.client)
         self.service=service
 
+    def local_token(self, sid):
+        stage = self.store.db.execute("SELECT cancelled FROM joint_stage WHERE sid=?", (sid,)).fetchone()
+        return (super().local_token(sid), stage["cancelled"] if stage else None)
+
     def resume(self,job_id,io_id=''):
         job=self.store.get_inbound(job_id)
         if not job: raise InboundError('入库记录不存在')
@@ -69,7 +73,17 @@ class JointService:
         CREATE TABLE IF NOT EXISTS joint_allocation(id INTEGER PRIMARY KEY,group_sid INTEGER NOT NULL,stage_sid INTEGER NOT NULL,source_line INTEGER NOT NULL,qty TEXT NOT NULL,UNIQUE(stage_sid,source_line));
         CREATE TABLE IF NOT EXISTS joint_package(batch_id INTEGER PRIMARY KEY,finished INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS joint_audit(id INTEGER PRIMARY KEY,group_sid INTEGER,at TEXT,action TEXT,detail TEXT);
-        ''');self.store.db.commit()
+        ''')
+        with self.store.db:
+            self.store.db.execute("""
+                UPDATE unplanned_meta
+                SET (catalog_owner, catalog_auth) =
+                    (SELECT s.owner_co_id, s.auth_co_id FROM session s WHERE s.id=unplanned_meta.sid),
+                    revision=revision+1, checked_revision=-1
+                WHERE sid IN (SELECT g.sid FROM joint_group g JOIN session s ON s.id=g.sid
+                              JOIN unplanned_meta m ON m.sid=g.sid
+                              WHERE (m.catalog_owner, m.catalog_auth) <> (s.owner_co_id, s.auth_co_id))
+            """)
         self.inbound=JointInbound(self)
 
     def account(self):
@@ -129,12 +143,13 @@ class JointService:
             if str(expected)!=str(int(expected)) or not 1<=int(expected)<=10000: raise ValueError('预计子件数应为1至10000的整数，或留空')
             expected=int(expected)
         else: expected=None
-        if self.store.db.execute('SELECT 1 FROM joint_group WHERE account=? AND mother=?',(account,mother)).fetchone(): raise ValueError('此母单已有联合批次，请查询原批次继续，不能重复新建')
+        if self.store.db.execute('SELECT 1 FROM joint_group WHERE account=? AND mother=? COLLATE NOCASE',(account,mother)).fetchone(): raise ValueError('此母单已有联合批次，请查询原批次继续，不能重复新建')
         pos=[self.resolve_po(no) for no in nos];pos=list({p['po_id']:p for p in pos}.values())
         # 采购单读取在锁外：回锁后重新确认母单未被其他请求抢先登记。
-        if self.store.db.execute('SELECT 1 FROM joint_group WHERE account=? AND mother=?',(self.account(),mother)).fetchone(): raise ValueError('此母单已有联合批次，请查询原批次继续，不能重复新建')
+        if self.account() != account: raise ValueError('核对采购单期间登录账号已变化，请重新操作')
+        if self.store.db.execute('SELECT 1 FROM joint_group WHERE account=? AND mother=? COLLATE NOCASE',(account,mother)).fetchone(): raise ValueError('此母单已有联合批次，请查询原批次继续，不能重复新建')
         if len({(p['owner'],p['auth']) for p in pos})!=1: raise ValueError('只能合并同货主、同仓库公司的采购单')
-        s=self.receipt.new(body.get('note',''));sid=s['session']['id']
+        s=self.receipt.new(body.get('note',''),owner=pos[0]['owner'],auth=pos[0]['auth']);sid=s['session']['id']
         with self.store.db:
             self.store.db.execute('UPDATE session SET input_no=?,id_type=?,owner_co_id=?,auth_co_id=? WHERE id=?',('LH'+now_str()[:10].replace('-','')+'-'+str(sid).zfill(4),'joint',pos[0]['owner'],pos[0]['auth'],sid))
             self.store.db.execute('UPDATE session SET items_json=? WHERE id=?',(json_text([normalize_po_item(r) for p in pos for r in p['raw']]),sid))
@@ -200,10 +215,17 @@ class JointService:
                 short+=max(p-r,Decimal(0));over+=max(r-p,Decimal(0))
             rows.append(dict(t,plan=float(p) if p is not None else None,recv=float(r),kind=kind,delta=float(r-p) if p is not None else None))
         stages=[]
-        for row in self.store.db.execute('SELECT * FROM joint_stage WHERE group_sid=? AND cancelled=0 ORDER BY sid',(sid,)):
-            st=dict(row);st['po_id']=self.store.get_session(st['sid'])['po_id'];st['jobs']=[{k:v for k,v in j.items() if k!='snapshot_json'} for j in self.store.inbound_jobs(st['sid'])];st['can_cancel']=not any(j['status']!='rejected' for j in st['jobs']);st['total']=float(sum((quantity(r['qty']) for r in self.store.db.execute('SELECT qty FROM joint_allocation WHERE stage_sid=?',(st['sid'],))),Decimal(0)));stages.append(st)
-        for st in stages:
-            st['can_submit'] = all(j['status'] in ('rejected', 'closed_no_order') for j in st['jobs'])
+        for row in self.store.db.execute('SELECT * FROM joint_stage WHERE group_sid=? ORDER BY sid',(sid,)):
+            st = dict(row)
+            st['jobs'] = [{k:v for k,v in j.items() if k!='snapshot_json'} for j in self.store.inbound_jobs(st['sid'])]
+            if st['cancelled'] and not st['jobs']:
+                continue
+            st['po_id'] = self.store.get_session(st['sid'])['po_id']
+            editable = not st['cancelled'] and all(j['status'] in ('rejected', 'closed_no_order') for j in st['jobs'])
+            st['can_cancel'] = st['can_submit'] = editable
+            st['total'] = float(sum((quantity(r['qty']) for r in self.store.db.execute(
+                'SELECT qty FROM joint_allocation WHERE stage_sid=?', (st['sid'],))), Decimal(0)))
+            stages.append(st)
         return dict(session=s,group=g,meta=meta,purchases=pos,batches=batches,rows=rows,stages=stages,warnings=list(dict.fromkeys(warnings)),totals=dict(short=float(short),over=float(over),extra=float(extra)),total=sum(r['recv'] for r in rows))
 
     def history(self,query='',kind='all'):
@@ -220,7 +242,8 @@ class JointService:
     def cancel(self,sid,stage_sid):
         st=self.stage(stage_sid)
         if st['group_sid']!=sid: raise ValueError('分配不属于当前批次')
-        if any(j['status']!='rejected' for j in self.store.inbound_jobs(stage_sid)): raise ValueError('已提交或结果待核实，不能取消数量占用；请继续原单')
+        if st['cancelled']: raise ValueError('此分配已取消，请刷新')
+        if any(j['status'] not in ('rejected', 'closed_no_order') for j in self.store.inbound_jobs(stage_sid)): raise ValueError('已提交或结果待核实，不能取消数量占用；请继续原单')
         with self.store.db:
             self.store.db.execute('UPDATE joint_stage SET cancelled=1 WHERE sid=?',(stage_sid,))
         self.receipt.touch(sid);self.audit(sid,'取消未提交分配',str(stage_sid))
@@ -251,6 +274,7 @@ class JointService:
             if canonical(raw)!=canonical(purchases[pid]['live']):raise ValueError('采购单已变化，请刷新后重新分配')
             for x in aggregate([normalize_po_item(r) for r in raw]).values():
                 if not x['sku_id'] or x['row_count']!=1 or x['ordered'] is None or x['erp_received'] is None:raise ValueError('采购单重复编码或数量未知，请处理后再分配')
+        self.guard(sid, report['meta']['revision'], reconciliation=True)
         # Direct inserts in one local transaction. No helper with implicit commit inside this block.
         with self.store.db:
             for pid,quantities in grouped.items():
@@ -292,7 +316,7 @@ class JointService:
             if body.get('confirmed') is not True:raise ValueError('请确认此物流单属于当前母单 / 整票')
             no=clean(body.get('tracking_no'),200)
             if not no:raise ValueError('请输入物流单号')
-            other=self.store.db.execute('SELECT g.sid FROM batch b JOIN joint_group g ON g.sid=b.session_id WHERE b.tracking_no=? AND g.account=? AND g.sid<>?',(no,self.account(),sid)).fetchone()
+            other=self.store.db.execute('SELECT g.sid FROM batch b JOIN joint_group g ON g.sid=b.session_id WHERE b.tracking_no=? COLLATE NOCASE AND g.account=? AND g.sid<>?',(no,self.account(),sid)).fetchone()
             if other:raise ValueError('此物流单已登记在另一个联合批次，不能重复收货')
             b,_=self.store.ensure_batch(sid,no);self.receipt.touch(sid);r=self.state(sid);r['current_batch']=b['id'];return r
         if action=='finish_package':
@@ -302,7 +326,7 @@ class JointService:
         if action in ('edit','delete_line','delete_batch','rename'):
             if action=='rename':
                 no=clean(body.get('tracking_no'),200)
-                other=self.store.db.execute('SELECT g.sid FROM batch b JOIN joint_group g ON g.sid=b.session_id WHERE b.tracking_no=? AND g.account=? AND g.sid<>?',(no,self.account(),sid)).fetchone()
+                other=self.store.db.execute('SELECT g.sid FROM batch b JOIN joint_group g ON g.sid=b.session_id WHERE b.tracking_no=? COLLATE NOCASE AND g.account=? AND g.sid<>?',(no,self.account(),sid)).fetchone()
                 if other:raise ValueError('此物流单已登记在另一个联合批次，不能重复收货')
             reserved=self.reserved(sid)
             if action in ('delete_batch','rename'):

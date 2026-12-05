@@ -1130,6 +1130,31 @@ def restore_pending():
     return os.path.isdir(os.path.join(DATA, restore.PENDING))
 
 
+_active_writes = 0
+_staging_restore = False
+
+
+@contextlib.contextmanager
+def restore_write_block(path):
+    """Keep admission closed across lock releases during a restore or a write."""
+    global _active_writes, _staging_restore
+    staging = path == "/api/restore/stage"
+    if _staging_restore or (path != "/api/restore/cancel" and restore_pending()):
+        yield "已选择恢复备份，重启应用前不能修改数据。如需继续使用，请先取消恢复。"
+        return
+    if staging and _active_writes:
+        yield "仍有操作正在保存，请稍后重新准备恢复。"
+        return
+    _active_writes += 1
+    _staging_restore = staging
+    try:
+        yield ""
+    finally:
+        _active_writes -= 1
+        if staging:
+            _staging_restore = False
+
+
 def restore_source(q):
     """id = listed backup identifier (legacy folder names accepted); path = explicit source."""
     bid, path = str(q.get("id") or "").strip(), str(q.get("path") or "").strip()
@@ -1732,7 +1757,10 @@ class Handler(BaseHTTPRequestHandler):
                             except Exception as exc:
                                 result['errors'].append('普通收货：' + str(exc))
                         return self._ok(**result)
-                    return self._ok(**extra_history(text))
+                    kind = q.get("kind", "all")
+                    if kind not in ("all", "purchase", "tracking"):
+                        return self._fail("请选择有效的查询类型")
+                    return self._ok(**extra_history(text, kind))
             except Exception as e:return self._fail(str(e))
         if path.startswith('/api/joint/'):
             try:
@@ -2152,16 +2180,16 @@ class Handler(BaseHTTPRequestHandler):
         # 数据已在锁内取完；写导出文件是本地慢 I/O，放到锁外。
         with unlocked("export-file"):
             try:
-                path = EXPORTS.target(safe_filename(base + (".xlsx" if fmt == "xlsx" else ".csv")), "收货明细")
-                if fmt == "xlsx":
-                    # 物流单号、商品编码按文字写，Excel 打开不变科学计数
-                    xlsx.write_xlsx(path, "收货明细", cols, rows, text_cols=[0, 1, 3, 7])
-                else:
-                    with open(path, "w", encoding="utf-8-sig", newline="") as f:
-                        w = csv.writer(f)
-                        w.writerow(cols)
-                        for r in rows:
-                            w.writerow(exportfiles.csv_row(r))
+                with EXPORTS.output(base + (".xlsx" if fmt == "xlsx" else ".csv"), "收货明细") as (path, temporary):
+                    if fmt == "xlsx":
+                        # 物流单号、商品编码按文字写，Excel 打开不变科学计数
+                        xlsx.write_xlsx(temporary, "收货明细", cols, rows, text_cols=[0, 1, 3, 7])
+                    else:
+                        with open(temporary, "w", encoding="utf-8-sig", newline="") as f:
+                            w = csv.writer(f)
+                            w.writerow(cols)
+                            for r in rows:
+                                w.writerow(exportfiles.csv_row(r))
             except exportfiles.ExportDirError as e:
                 return self._fail(str(e), error_code=e.error_code)
             except OSError as e:
@@ -2190,10 +2218,10 @@ class Handler(BaseHTTPRequestHandler):
             if hasattr(self, "_desktop_body"):
                 del self._desktop_body
             self._desktop_body = self._body()
-            if path != "/api/restore/cancel" and restore_pending():
-                return self._fail("已选择恢复备份，正在等待重启应用。重启前不能修改任何数据；如需继续使用，请先取消恢复。", code=409)
             fn = getattr(self, "_post_" + path.strip("/").replace("/", "_").replace("-", "_"), self._nf)
-            with state_lock:
+            with state_lock, restore_write_block(path) as blocked:
+                if blocked:
+                    return self._fail(blocked, code=409)
                 try:
                     if path in ("/api/login", "/api/login/restore", "/api/sms/login", "/api/qr/finish", "/api/logout"):
                         LAN.invalidate()
@@ -2583,7 +2611,9 @@ class Handler(BaseHTTPRequestHandler):
             note = REMOTE.tailscale_logout()
         except OSError as e:
             return self._fail("Tailscale 退出登录失败：%s" % e)
-        return self._ok(msg=note or "已退出 Tailscale 登录", **REMOTE.status())
+        if note:
+            return self._fail(note)
+        return self._ok(msg="已退出 Tailscale 登录", **REMOTE.status())
 
     def _post_api_remote_cpolar_restart(self):
         """内置 cpolar：手动重连（换一个新的免费地址，或下载失败后重试）。"""
@@ -3068,18 +3098,18 @@ class Handler(BaseHTTPRequestHandler):
             return "物流子批次已删除或变更，请重新扫描物流单号", None
         return None, (STORE.client_op_get(op["id"]) if op else None)
 
-    def _cur_session(self, bid=0):
-        """收货类操作的上下文单据：优先 body 里的 sid，其次当前 active。"""
+    def _cur_session(self, sid=None):
+        """只在兼容未提供 sid 的旧调用方时使用当前批次。"""
+        if sid is None:
+            return STORE.active_session()
         try:
-            sid = int(bid or 0)
-        except Exception:
-            sid = 0
-        s = STORE.get_session(sid) if sid else None
-        return s or STORE.active_session()
+            return STORE.get_session(int(sid))
+        except (TypeError, ValueError):
+            return None
 
     def _post_api_tracking_scan(self):
         b = self._body()
-        s = self._cur_session(b.get("sid") or 0)
+        s = self._cur_session(b.get("sid"))
         if not s:
             return self._fail("请先创建收货批次")
         if s["state"] == "closed":
@@ -3106,7 +3136,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _post_api_item_scan(self):
         b = self._body()
-        s = self._cur_session(b.get("sid") or 0)
+        s = self._cur_session(b.get("sid"))
         if not s:
             return self._fail("请先创建收货批次")
         if s["state"] == "closed":
@@ -3234,7 +3264,7 @@ class Handler(BaseHTTPRequestHandler):
     def _post_api_item_choose(self):
         """多候选时人工选定后继续追加"""
         b = self._body()
-        s = self._cur_session(b.get("sid") or 0)
+        s = self._cur_session(b.get("sid"))
         if not s:
             return self._fail("请先创建收货批次")
         if s["state"] == "closed":
@@ -3299,7 +3329,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             return self._fail("数量修改失败")
         bid = b.get("batch_id")
-        s = self._cur_session(b.get("sid") or 0)
+        s = self._cur_session(b.get("sid"))
         sid = s["id"] if s else 0
         try:
             op, old = client_op(b, "/api/line/set", {"line_id": lid, "qty": qty})
@@ -3325,7 +3355,7 @@ class Handler(BaseHTTPRequestHandler):
             log("line del fail: %s" % e)
             return self._fail(str(e) if "入库" in str(e) else "删除失败")
         bid = b.get("batch_id")
-        s = self._cur_session(b.get("sid") or 0)
+        s = self._cur_session(b.get("sid"))
         sid = s["id"] if s else 0
         return self._ok(lines=cur_lines(sid, bid) if bid else [],
                         items=po_items(sid) if sid else [],
@@ -3501,10 +3531,6 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             return self._fail("无法打开导出文件夹：%s" % e, error_code="E-DATA-1008")
         return self._ok(folder=folder)
-
-
-def safe_filename(s):
-    return re.sub(r'[\\/:*?"<>|]+', "_", s)
 
 
 # ---------------------------------------------------------------- 启动
