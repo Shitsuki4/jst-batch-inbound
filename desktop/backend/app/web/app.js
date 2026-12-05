@@ -1810,7 +1810,7 @@
     var no = $('#q-po').value.trim();
     if (!no) return toast('请输入采购单号等关键字', 'warn');
     queryOpen.po=true;var request=++querySeq.po;$('#btn-close-po').hidden=false;
-    Promise.all([api('/api/query/po?no=' + encodeURIComponent(no) + '&refresh=1'),api('/api/receipts/extra-history?q='+encodeURIComponent(no))]).then(function (results) {var r=results[0],extra=extraHistoryHTML(results[1].rows,results[1].errors);
+    Promise.all([api('/api/query/po?no=' + encodeURIComponent(no) + '&refresh=1'),api('/api/receipts/extra-history?kind=purchase&q='+encodeURIComponent(no))]).then(function (results) {var r=results[0],extra=extraHistoryHTML(results[1].rows,results[1].errors);
       if(!queryOpen.po||request!==querySeq.po||document.querySelector('.qty-saving,.qty-save-error,.qty-unsaved'))return;
       if(!results[1].ok)extra='<p class="error">其他收货来源查询失败：'+esc(results[1].msg)+'</p>';
       if (!r.ok){$('#q-po-out').innerHTML=extra+'<p class="error">普通收货查询失败：'+esc(r.msg||'请检查登录与权限后重试')+'</p>';return;}
@@ -1857,7 +1857,7 @@
     var no = $('#q-tk').value.trim();
     if (!no) return toast('请输入物流单号关键字', 'warn');
     queryOpen.tk=true;var request=++querySeq.tk;$('#btn-close-tk').hidden=false;
-    Promise.all([api('/api/query/tracking?no=' + encodeURIComponent(no)),api('/api/receipts/extra-history?q='+encodeURIComponent(no))]).then(function (results) {var r=results[0],extra=extraHistoryHTML(results[1].rows,results[1].errors);
+    Promise.all([api('/api/query/tracking?no=' + encodeURIComponent(no)),api('/api/receipts/extra-history?kind=tracking&q='+encodeURIComponent(no))]).then(function (results) {var r=results[0],extra=extraHistoryHTML(results[1].rows,results[1].errors);
       if(!queryOpen.tk||request!==querySeq.tk||document.querySelector('.qty-saving,.qty-save-error,.qty-unsaved'))return;
       if(!results[1].ok)extra='<p class="error">其他收货来源查询失败：'+esc(results[1].msg)+'</p>';
       if (!r.ok){$('#q-tk-out').innerHTML=extra+'<p class="error">普通收货查询失败：'+esc(r.msg||'请检查登录与权限后重试')+'</p>';return;}
@@ -1868,7 +1868,7 @@
           + '<span class="chip">采购单 ' + esc(b.po_id) + '</span></div>'
           + '<div class="q-kv"><span>首次扫描：' + esc(b.first_scan_at) + '</span>'
           + '<span>供应商：' + esc(b.supplier || '—') + '</span>'
-          + '<span>所属采购单状态：' + (b.state === 'active' ? '收货中' : '已结束') + '</span></div>'
+          + '<span>所属采购单状态：' + ({active:'收货中',paused:'已挂起',closed:'已结束'}[b.state] || '未知') + '</span></div>'
           + '<div class="q-sub">该批次商品明细（数量可直接修改）</div>'
           + linesTable(b.lines)
           + '<div class="q-actions">'

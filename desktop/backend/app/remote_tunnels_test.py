@@ -297,6 +297,14 @@ class TailnetAgentTest(unittest.TestCase):
         self.assertEqual(a.logout(), "")
         self.assertFalse(os.path.exists(a.state_dir))
 
+    def test_logout_without_confirmation_keeps_state(self):
+        a = self.agent()
+        os.makedirs(a.state_dir)
+        with open(self.exe, "w", encoding="utf-8") as f:
+            f.write("raise SystemExit(0)\n")
+        self.assertIn("未确认注销", a.logout())
+        self.assertTrue(os.path.isdir(a.state_dir))
+
     def test_missing_binary(self):
         a = tunnels.TailnetAgent(lambda m: None, os.path.join(self.tmp, "nope.exe"), os.path.join(self.tmp, "s"))
         a.start()

@@ -44,6 +44,14 @@ class BackupManager:
                 continue
         return result
 
+    def _local_backups(self):
+        success = self.policy.state.get("last_success") or {}
+        latest_local = success.get("directory") if isinstance(success, dict) else None
+        owner = self.policy.state["owner"]
+        return (m for m in self.manifests()
+                if m.get("complete") and (m.get("backup_owner", m.get("automatic_owner")) == owner
+                                           or m["directory"] == latest_local))
+
     def status(self):
         rows = self.list_backups()
         usage = free = None
@@ -144,7 +152,8 @@ class BackupManager:
         self.policy.probe(root)
         dest = root / (datetime.now().strftime("%Y%m%d-%H%M%S-%f") + "-" + reason)
         dest.mkdir()
-        m = {"format": 1, "version": VERSION, "reason": reason, "created": time.time(), "files": [], "complete": False}
+        m = {"format": 1, "version": VERSION, "reason": reason, "created": time.time(), "files": [],
+             "complete": False, "backup_owner": self.policy.state["owner"]}
         if automatic:
             m["automatic_owner"] = self.policy.state["owner"]
         sources = []
@@ -157,13 +166,19 @@ class BackupManager:
                         # 固定读快照：之后的写入不进入本次备份，也不阻塞写入方。
                         source.execute("BEGIN")
                         source.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()
+                    else:
+                        # A rollback-journal reader would block writers. Copy it
+                        # before releasing the business lock to keep one snapshot.
+                        with closing(sqlite3.connect(dest / path.name)) as out:
+                            source.backup(out)
                 released = getattr(self.lock, "released", None)
                 outside = released("backup") if released and reason != "pre-restore" else contextlib.nullcontext()
                 with outside:
                     for path, source in sources:
                         target = dest / path.name
                         with closing(sqlite3.connect(target)) as out:
-                            source.backup(out)
+                            if source.in_transaction:
+                                source.backup(out)
                             out.execute("PRAGMA journal_mode=DELETE")
                             if out.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
                                 raise RuntimeError("备份数据库完整性检查失败：" + path.name)
@@ -214,7 +229,7 @@ class BackupManager:
                 if isinstance(success, dict) and success.get("version") == VERSION:
                     return
                 raise
-        if not any(m.get("version") == VERSION and m.get("complete") for m in self.manifests()):
+        if not any(m.get("version") == VERSION for m in self._local_backups()):
             self.create("pre-upgrade")  # Fail closed: do not migrate an existing DB without backup.
 
     def daily(self):
@@ -223,8 +238,7 @@ class BackupManager:
         if self.policy.settings["directory"]:
             self.policy.probe(self.root)
         today = datetime.now().date()
-        if not any(m.get("complete") and datetime.fromtimestamp(m["created"]).date() == today
-                   for m in self.manifests()):
+        if not any(datetime.fromtimestamp(m["created"]).date() == today for m in self._local_backups()):
             self.create("daily")
 
     def start(self):

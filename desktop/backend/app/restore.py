@@ -385,20 +385,43 @@ def _move(src, dst, step):
         _FAULT(step)
 
 
-def _rollback(data, j):
-    """Undo a (possibly partial) apply described by journal j. Idempotent."""
+def _rollback(data, j, result):
+    """Persist each phase before starting the next one, including during recovery."""
     pending, rb = data / PENDING, Path(j["rollback"])
-    pending.mkdir(exist_ok=True)
-    for name in j["incoming"]:
-        # Move-out of all current files precedes any move-in, so a file present in
-        # data but absent from pending was moved in by us.
-        if (data / name).exists() and not (pending / name).exists():
-            os.replace(data / name, pending / name)
+    if j["state"] == "applying":
+        # Older releases could leave an applying journal after parking the
+        # failed restore. In that case the live files have already been put back.
+        if pending.is_dir():
+            for name in j["incoming"]:
+                if (data / name).exists() and not (pending / name).exists():
+                    os.replace(data / name, pending / name)
+            _fsync_dir(pending)
+            _fsync_dir(data)
+        j.update(state="restoring_originals", result=result)
+        _write_json_atomic(data / JOURNAL, j)
     if rb.is_dir():
         for p in rb.iterdir():
             os.replace(p, data / p.name)
         _fsync_dir(data)
         rb.rmdir()
+    result = j["result"]
+    result["parked"] = str(data / ("restore-failed-" + rb.name.removeprefix("restore-rollback-"))) if pending.is_dir() else ""
+    j.update(state="rolled_back", result=result)
+    _write_json_atomic(data / JOURNAL, j)
+
+
+def _finish_apply(data, j):
+    pending = data / PENDING
+    result = j["result"]
+    if j["state"] == "applied":
+        _rmtree(pending)
+    elif result["parked"] and pending.is_dir():
+        os.replace(pending, result["parked"])
+    _fsync_dir(data)
+    _write_json_atomic(data / RESULT, result)
+    (data / JOURNAL).unlink()
+    _fsync_dir(data)
+    return result
 
 
 def _park_pending(data):
@@ -416,13 +439,11 @@ def apply_pending(data_dir):
     jpath, pending = data / JOURNAL, data / PENDING
     if jpath.exists():
         j = json.loads(jpath.read_text(encoding="utf-8"))
-        _rollback(data, j)
-        parked = _park_pending(data)
-        res = {"ok": False, "status": "recovered", "at": time.time(),
-               "error": "上次恢复中断，已回滚到恢复前的数据", "parked": parked}
-        _write_json_atomic(data / RESULT, res)
-        jpath.unlink()
-        return res
+        if j["state"] in ("applying", "restoring_originals"):
+            result = {"ok": False, "status": "recovered", "at": time.time(),
+                      "error": "上次恢复中断，已回滚到恢复前的数据"}
+            _rollback(data, j, result)
+        return _finish_apply(data, j)
     if not pending.is_dir():
         return None
     v = verify(pending)
@@ -449,18 +470,13 @@ def apply_pending(data_dir):
             _move(pending / n, data / n, "in:" + n)
         _fsync_dir(data)
     except Exception as e:
-        _rollback(data, j)
-        parked = _park_pending(data)
-        res = {"ok": False, "status": "rolled_back", "at": time.time(), "error": str(e), "parked": parked}
-        _write_json_atomic(data / RESULT, res)
-        jpath.unlink()
-        return res
+        result = {"ok": False, "status": "rolled_back", "at": time.time(), "error": str(e)}
+        _rollback(data, j, result)
+        return _finish_apply(data, j)
     res = {"ok": True, "status": "applied", "at": time.time(), "restored": incoming,
            "kept_current": [n for n in DB_NAMES if n not in outgoing and (data / n).exists()],
            "rollback": str(rb), "version": v["manifest"].get("version", ""),
            "backup_created": v["manifest"].get("created")}
-    jpath.unlink()  # commit point: from here on a crash must not roll back
-    _fsync_dir(data)
-    _write_json_atomic(data / RESULT, res)
-    _rmtree(pending)
-    return res
+    j.update(state="applied", result=res)
+    _write_json_atomic(jpath, j)  # Durable commit point; cleanup can be retried.
+    return _finish_apply(data, j)

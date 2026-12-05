@@ -36,6 +36,17 @@ class UnplannedHintTest(unittest.TestCase):
     def test_missing_db_and_blank_tracking_return_none(self):
         self.assertIsNone(unplanned_hint.lookup(os.path.join(self.tmp.name, 'nope.db'), 'SF1', 'PO1'))
         self.assertFalse(os.path.exists(os.path.join(self.tmp.name, 'nope.db')), '不应创建库文件')
+
+    def test_older_same_purchase_is_prioritized_before_truncating_the_list(self):
+        sid, _ = self.register('SF100', items=())
+        with self.s.store.db:
+            self.s.store.db.execute('UPDATE session SET po_id=? WHERE id=?', ('PO1', sid))
+        for _ in range(unplanned_hint.MAX_MATCHES):
+            self.register('SF100', items=())
+        hint = unplanned_hint.lookup(self.path, 'SF100', 'PO1')
+        self.assertEqual(hint['kind'], 'same_po')
+        self.assertEqual(hint['record']['sid'], sid)
+        self.assertEqual(len(hint['matches']), unplanned_hint.MAX_MATCHES)
         self.assertIsNone(unplanned_hint.lookup(self.path, '   ', 'PO1'))
 
     def test_unlinked_registration_found_with_normalized_match(self):

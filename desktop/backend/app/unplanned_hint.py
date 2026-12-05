@@ -82,14 +82,13 @@ def lookup(path, tracking_no, po_id=''):
                                 tracking_no=r['tracking_no'], registered_at=r['first_scan_at'] or r['started_at'] or '',
                                 qty=float(qty or 0), sku_count=int(skus or 0), state=r['state'],
                                 status=_status(r['state'], kind), po_id=linked, note=r['note'] or ''))
-            if len(matches) >= MAX_MATCHES:
-                break
     finally:
         db.close()
     if not matches:
         return None
     # The more serious case (same PO already linked) is shown first.
     matches.sort(key=lambda m: 0 if m['kind'] == 'same_po' else 1)
+    matches = matches[:MAX_MATCHES]
     first = matches[0]
     detail = '（登记时间 %s，%s 件 / %d 个SKU，当前状态：%s）' % (
         first['registered_at'] or '未知', _num(first['qty']), first['sku_count'], first['status'])

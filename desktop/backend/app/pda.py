@@ -418,7 +418,9 @@ def make_handler(host, base):
                     self.receipt_scope=host.receipt_scope()   # 锁外取范围（含条码学习，避免锁内取范围与 scope_fetch 反向加锁）
             except Exception as e:
                 return self._fail(str(e))
-            with self._reply_after_unlock(), app.state_lock:
+            with self._reply_after_unlock(), app.state_lock, app.restore_write_block(path) as blocked:
+                if blocked:
+                    return self._fail(blocked, code=409)
                 try:
                     if path not in POSTS: return self._fail("PDA不能使用此接口",code=403,error_code="E-PDA-1000")
                     if path in RECEIPT or path == "/api/line/edit" or path.startswith(("/api/inbound/","/api/learned/")): self.check_receipt(b)
@@ -436,7 +438,16 @@ def make_handler(host, base):
                             return self._fail("此请求结果待核实，禁止重复计数；请查看本地实收记录",error_code="E-REQ-1409")
                         self.receipt_request=rid
                     fn=getattr(self,"_post_"+path.strip("/").replace("/","_"))
-                    return self._run_logged(path,fn)
+                    from native_bridge import CTX, now
+                    scan = path in ("/api/item/scan", "/api/item/choose")
+                    CTX.action = "scan" if scan else "edit"
+                    CTX.raw = str(b.get("code") or "")[:200] if scan else ""
+                    CTX.scan_at = now() if scan else ""
+                    CTX.device = "PDA:" + self.device["name"]
+                    try:
+                        return self._run_logged(path,fn)
+                    finally:
+                        CTX.__dict__.clear()
                 except Exception as e:
                     # A handler may have committed before failing. Leave reservation unknown, never replay it.
                     if app.STORE.db.in_transaction:

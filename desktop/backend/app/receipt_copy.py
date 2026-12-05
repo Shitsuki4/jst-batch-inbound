@@ -62,7 +62,7 @@ def copy_previous(store, body, *, account, guard, validate, after_write=None):
         token = hmac.new(_KEY, _json(snapshot).encode('utf-8'), hashlib.sha256).hexdigest()
         preview = dict(source_batch_id=source['id'], source_tracking=source['tracking_no'],
                        target_batch_id=bid, target_tracking=target['tracking_no'],
-                       lines=[{k: r[k] for k in ('sku_id', 'sku_code', 'name', 'spec', 'qty', 'matched')} for r in rows],
+                       lines=[{k: r[k] for k in ('sku_id', 'sku_code', 'name', 'spec', 'qty', 'matched', 'match_src')} for r in rows],
                        total=sum(float(r['qty']) for r in rows), fingerprint=token, skip_confirmation=skip)
         if action == 'copy_preview':
             db.rollback()
@@ -71,8 +71,8 @@ def copy_previous(store, body, *, account, guard, validate, after_write=None):
             raise ValueError('来源单号、商品或数量已变化，或确认已失效，请重新预览后复制')
         at = now_str()
         for r in rows:
-            db.execute('INSERT INTO line(session_id,batch_id,poi_id,key,sku_id,i_id,sku_code,name,spec,qty,matched,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
-                       (sid, bid, r['poi_id'], r['key'], r['sku_id'], r['i_id'], r['sku_code'], r['name'], r['spec'], r['qty'], r['matched'], at))
+            db.execute('INSERT INTO line(session_id,batch_id,poi_id,key,sku_id,i_id,sku_code,name,spec,qty,matched,updated_at,match_src) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                       (sid, bid, r['poi_id'], r['key'], r['sku_id'], r['i_id'], r['sku_code'], r['name'], r['spec'], r['qty'], r['matched'], at, r['match_src']))
         db.execute('INSERT INTO receipt_copy_log(target_bid,sid,source_bid,source_tracking,target_tracking,snapshot_json,at) VALUES(?,?,?,?,?,?,?)',
                    (bid, sid, source['id'], source['tracking_no'], target['tracking_no'], _json(preview), at))
         if body.get('dont_prompt') is True:

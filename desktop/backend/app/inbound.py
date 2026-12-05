@@ -259,13 +259,11 @@ class PurchaseInAPI:
     @classmethod
     def remark_tracking(cls, remark):
         """从入库单备注里取出小助手写入的物流单号（大小写不敏感，统一转大写）。"""
-        remark = text(remark)
-        i = remark.find(cls.REMARK_TAG)
-        if i < 0:
-            return set()
-        tail = remark[i + len(cls.REMARK_TAG):]
-        tail = re.split(r"[（(]", tail, maxsplit=1)[0]
-        return {t.strip().upper() for t in re.split(r"[、,，;；\s]+", tail) if t.strip()}
+        found = set()
+        for segment in text(remark).split(cls.REMARK_TAG)[1:]:
+            tail = re.split(r"[（(]", segment, maxsplit=1)[0]
+            found.update(t.upper() for t in re.split(r"[、,，;；\s]+", tail) if t)
+        return found
 
     @classmethod
     def remark_text(cls, tracking_nos, sid=None):
@@ -315,12 +313,12 @@ class PurchaseInAPI:
         if not tag:
             return None
         row = self.row(io_id)
-        if text(row.get("status")) != "待入库":
-            return "入库单已不是待入库状态，没有改备注"
         old = text(row.get("remark"))
         have = self.remark_tracking(old)
         if {text(t).upper() for t in tracking_nos if text(t)} <= have:
             return None
+        if text(row.get("status")) != "待入库":
+            return "入库单已不是待入库状态，没有改备注"
         payload = dict(row)
         payload["remark"] = (old + " " + tag).strip() if old else tag
         self.client.callback(self.list_url, "Save", [json_text(payload)], fields=self.fields)
@@ -647,7 +645,7 @@ class InboundService:
             preview = self.preview(sid, wh_id, mode=mode, allocation=True)
             if not fingerprint or fingerprint != preview["fingerprint"] or self.local_token(sid) != token:
                 raise InboundError("采购行标识、成本、数量、实收或仓库已变化，请重新预览后分配")
-            if any(j["status"] not in ("complete", "rejected") for j in preview["jobs"]):
+            if any(j["status"] not in ("complete", "rejected", "closed_no_order") for j in preview["jobs"]):
                 raise InboundError("尚有未完成入库记录，请先核查原单")
             values = checked_allocations(preview["snapshot"].get("purchase_lines", []),
                                          preview["snapshot"]["items"], allocations)
@@ -772,7 +770,7 @@ class InboundService:
         if text(self.client.coid) != job["login_co_id"]:
             raise InboundError("请登录创建这条入库记录时的公司账号，再继续原单")
         if job["status"] == "complete":
-            return job
+            return self._tag_tracking(job, snapshot, api)
         io_id = job["io_id"]
         if bind_io_id:
             if io_id and io_id != bind_io_id:
@@ -799,12 +797,21 @@ class InboundService:
             raise InboundError("上次创建结果不明，请先在聚水潭核查并关联原单号，系统不会自动重建")
         try:
             api.fill(io_id, snapshot)
-            self.store.update_inbound(job_id, "complete")
         except Exception as e:
             self.store.update_inbound(job_id, "pending", error=str(e))
             raise InboundError("入库单 %s 尚未完成数量核对，请继续原单（不会重复创建）。原因：%s" % (io_id, e))
-        job = self.store.get_inbound(job_id)
-        # 数量核对完再把物流单号写进备注，供其他电脑开单前核对；写不成不影响已完成的入库单。
+        # A restart during tagging will resume the existing draft by ID.
+        job = self._tag_tracking(self.store.get_inbound(job_id), snapshot, api)
+        self.store.update_inbound(job_id, "complete")
+        result = self.store.get_inbound(job_id)
+        if job.get("notes"):
+            result["notes"] = job["notes"]
+        return result
+
+    def _tag_tracking(self, job, snapshot, api):
+        if job["tracking_tagged"]:
+            return job
+        io_id = job["io_id"]
         tracking = [b["tracking_no"] for b in snapshot.get("batches", []) if text(b.get("tracking_no"))]
         try:
             why = api.tag_remark(io_id, tracking, snapshot.get("session_id"))
@@ -812,4 +819,8 @@ class InboundService:
             why = str(e)
         if why:
             job = dict(job, notes=["[E-INB-2011] 物流单号没能写进入库单 %s 的备注（%s），其他电脑开单前无法据此核对，请在聚水潭手动补上" % (io_id, why)])
+        else:
+            with self.store.db:
+                self.store.db.execute("UPDATE inbound_job SET tracking_tagged=1 WHERE id=?", (job["id"],))
+            job = dict(job, tracking_tagged=1)
         return job

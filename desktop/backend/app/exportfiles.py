@@ -7,10 +7,12 @@
 自定义路径存在数据目录的 export-settings.json（非 ASCII 字符转义成 \\uXXXX，
 卸载程序和 native-settings.json 里的录像目录一样能读出来）。改路径不移动旧文件。
 """
+import contextlib
 import json
 import os
 import re
 import threading
+import tempfile
 import time
 from datetime import datetime
 
@@ -139,7 +141,16 @@ class ExportDir:
 
     def target(self, name, category=None, at=None):
         """导出文件的完整路径：根目录\\日期\\类别\\文件名。重名时加 (2)、(3)……不覆盖旧文件。"""
-        name = safe_component(name)
+        name = _BAD.sub("_", str(name or "")).strip().strip(".")
+        stem, ext = os.path.splitext(name)
+        ext = ext if len(ext) <= 16 else ""
+        if not ext:
+            stem = name
+        # Leave room for the extension and the collision suffix on both Windows
+        # and filesystems that limit filenames by bytes.
+        stem = safe_component(stem)[:150 - len(ext)]
+        stem = stem.encode("utf-8")[:220 - len(ext.encode("utf-8"))].decode("utf-8", "ignore")
+        name = stem + ext
         category = safe_component(category or category_of(name), OTHER)
         folder = os.path.join(self.root(), day_folder(at), category)
         try:
@@ -151,6 +162,30 @@ class ExportDir:
         while os.path.exists(path):
             path, n = os.path.join(folder, "%s (%d)%s" % (stem, n, ext)), n + 1
         return path
+
+    @contextlib.contextmanager
+    def output(self, name, category=None):
+        while True:
+            path = self.target(name, category)
+            try:
+                with open(path, "xb"):
+                    pass
+                break
+            except FileExistsError:
+                continue
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=os.path.dirname(path), delete=False) as file:
+                temporary = file.name
+            yield path, temporary
+            os.replace(temporary, path)
+        except BaseException:
+            if temporary:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(temporary)
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(path)
+            raise
 
     def relative_url(self, path):
         rel = os.path.relpath(path, self.root()).replace(os.sep, "/")

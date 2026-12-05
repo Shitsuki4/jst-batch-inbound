@@ -54,6 +54,7 @@ public static class PortableImport {
 
   Directory.CreateDirectory(target);
   var staging=Path.Combine(target,".portable-import-"+Guid.NewGuid().ToString("N"));
+  var movedFiles=new List<string>();
   try{
    int files=0;long bytes=0;
    foreach(var entry in new DirectoryInfo(data).EnumerateFileSystemInfos()){
@@ -63,7 +64,8 @@ public static class PortableImport {
     else CopyVerified(entry.FullName,Path.Combine(staging,"data",entry.Name),ref files,ref bytes);
    }
    var warning=Path.Combine(source,"service-exit-warning.txt");
-   if(File.Exists(warning))CopyVerified(warning,Path.Combine(staging,"service-exit-warning.txt"),ref files,ref bytes);
+   if(File.Exists(warning)&&!File.Exists(Path.Combine(target,"service-exit-warning.txt")))
+    CopyVerified(warning,Path.Combine(staging,"service-exit-warning.txt"),ref files,ref bytes);
    // Recordings stay where they are (they can be many GB). A portable copy with the default
    // recording folder (<portable>\录像) keeps using it: write that path into the copied settings.
    string recordingDir="";var defaultRecordings=Path.Combine(source,"录像");
@@ -77,18 +79,25 @@ public static class PortableImport {
     recordingDir=settings.Directory;
     Directory.CreateDirectory(staging);settings.Write(Path.Combine(staging,"native-settings.json"));files++;
    }
-   // Move into place: target\data is absent or empty (checked above).
+   var receipt=JsonSerializer.Serialize(new{source,imported_at=DateTimeOffset.Now.ToString("o"),files,bytes,recording_dir=recordingDir},new JsonSerializerOptions{WriteIndented=true});
+   File.WriteAllText(Path.Combine(staging,"portable-import.json"),receipt,new UTF8Encoding(false));
+   // Move data last. If any metadata move fails, the target can be retried.
+   foreach(var name in new[]{"service-exit-warning.txt","native-settings.json","portable-import.json"}){
+    var file=Path.Combine(staging,name);
+    if(!File.Exists(file))continue;
+    var destination=Path.Combine(target,name);
+    File.Move(file,destination,false);
+    movedFiles.Add(destination);
+   }
    if(Directory.Exists(targetData))Directory.Delete(targetData,false);
-   if(Directory.Exists(Path.Combine(staging,"data")))Directory.Move(Path.Combine(staging,"data"),targetData);
-   foreach(var name in new[]{"service-exit-warning.txt","native-settings.json"}){var p=Path.Combine(staging,name);if(File.Exists(p))File.Move(p,Path.Combine(target,name),false);}
-   Directory.Delete(staging,true);
-   File.WriteAllText(Path.Combine(target,"portable-import.json"),JsonSerializer.Serialize(new{source,imported_at=DateTimeOffset.Now.ToString("o"),files,bytes,recording_dir=recordingDir},new JsonSerializerOptions{WriteIndented=true}),new UTF8Encoding(false));
+   Directory.Move(Path.Combine(staging,"data"),targetData);
    var message=$"已把便携版数据复制到安装版（{files} 个文件）。便携版文件夹没有改动。"+(recordingDir!=""?"录像继续保存在："+recordingDir:"");
    return new(source,files,bytes,recordingDir,message);
   }catch{
-   // Nothing reached target\data unless the final move succeeded; drop the staging copy only.
-   try{if(Directory.Exists(staging))Directory.Delete(staging,true);}catch{}
+   foreach(var file in movedFiles)File.Delete(file);
    throw;
+  }finally{
+   try{if(Directory.Exists(staging))Directory.Delete(staging,true);}catch{}
   }
  }
 

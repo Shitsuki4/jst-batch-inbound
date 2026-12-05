@@ -1,5 +1,5 @@
 """Isolated backup/retention regression tests. No ERP, hardware, or user data."""
-from contextlib import closing
+from contextlib import closing, contextmanager
 import json
 from pathlib import Path
 import shutil
@@ -15,6 +15,53 @@ import restore
 
 
 class BackupPolicyTest(unittest.TestCase):
+    def test_backup_copies_rollback_journal_database_before_unlocking(self):
+        from statelock import StateLock
+
+        with tempfile.TemporaryDirectory() as directory:
+            data = Path(directory)
+            main, watch = data / "jst.db", data / "purchase_watch.db"
+            for path, mode in ((main, "WAL"), (watch, "DELETE")):
+                # Keep the writer independent from the backup connection.
+                with closing(sqlite3.connect(path)) as db, db:
+                    db.execute("PRAGMA journal_mode=" + mode)
+                    db.execute("CREATE TABLE state (revision INTEGER)")
+                    db.execute("INSERT INTO state VALUES (0)")
+
+            class UpdateOnUnlock(StateLock):
+                @contextmanager
+                def released(self, reason):
+                    with super().released(reason):
+                        if reason == "backup":
+                            with self:
+                                for path in (main, watch):
+                                    with closing(sqlite3.connect(path)) as db, db:
+                                        db.execute("UPDATE state SET revision=1")
+                        yield
+
+            manager = backup.BackupManager(data, UpdateOnUnlock())
+            manager.create()
+            target = Path(manager.status()["latest"]["directory"])
+            for path in (main, watch):
+                with closing(sqlite3.connect(target / path.name)) as db:
+                    self.assertEqual(db.execute("SELECT revision FROM state").fetchone()[0], 0)
+
+    def test_one_installation_backup_cannot_satisfy_another(self):
+        from restore_test import make_data
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            shared = root / "shared"
+            shared.mkdir()
+            for name in ("desk-a", "desk-b"):
+                data = root / name
+                make_data(data, [], marker=name)
+                manager = backup.BackupManager(data, threading.RLock())
+                manager.update_settings({"directory": str(shared)})
+                manager.before_upgrade()
+                manager.daily()
+                self.assertEqual(len(manager.policy.state["owned"]), 1)
+            self.assertEqual(len(list(shared.glob("*/manifest.json"))), 2)
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="jst-backup-policy-")
         self.addCleanup(self.tmp.cleanup)

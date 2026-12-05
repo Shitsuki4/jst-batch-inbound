@@ -1311,6 +1311,8 @@ class RemoteHost:
     def tailscale_logout(self):
         with self.lock:
             msg = self.ts.logout()
+            if msg:
+                return msg
             c = self.config()
             if c["tailscale_enabled"] and self.tailnet:
                 self.ts.configure("", c["tailscale_hostname"], tunnels.DEFAULT_TAILNET_LISTEN, self.tailnet.server_address[1])

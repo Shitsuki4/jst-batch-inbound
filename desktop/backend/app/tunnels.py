@@ -545,20 +545,22 @@ class TailnetAgent(_Agent):
     def logout(self):
         """从 tailnet 注销这台电脑并删掉节点状态。"""
         self.stop()
-        msg = ""
-        if self.available() and os.path.isdir(self.state_dir):
+        if os.path.isdir(self.state_dir):
+            if not self.available():
+                return "缺少 Tailscale 程序，无法确认注销。本机节点状态已保留。"
             try:
                 kw = {"creationflags": 0x08000000} if os.name == "nt" else {}
                 r = subprocess.run(list(self.launcher) + [self.exe, "--state-dir", self.state_dir, "--logout"], stdin=subprocess.DEVNULL,
                                    capture_output=True, timeout=30, **kw)
-                if r.returncode != 0:
-                    msg = "Tailscale 没能注销这台设备（可以到 login.tailscale.com/admin/machines 手动删除）"
-            except Exception as e:
-                msg = "Tailscale 没能注销这台设备：%s" % e
-        shutil.rmtree(self.state_dir, ignore_errors=True)
+                state = json.loads(r.stdout) if r.returncode == 0 and r.stdout else None
+                if not isinstance(state, dict) or state.get("state") != "LoggedOut":
+                    return "Tailscale 未确认注销，本机节点状态已保留。"
+                shutil.rmtree(self.state_dir)
+            except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+                return "Tailscale 退出登录未完成：%s" % e
         self.info = {}
-        self.log("Tailscale：已退出登录并删除本机节点状态" + ("；" + msg if msg else ""))
-        return msg
+        self.log("Tailscale：已退出登录并删除本机节点状态")
+        return ""
 
     def status(self):
         d = self.info or {}

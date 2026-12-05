@@ -339,6 +339,32 @@ def main():
     check("leftover journal recovered", res["status"] == "recovered" and marker(d3) == "new" and marker(d3, "catalog.db") == "new"
           and not (d3 / restore.JOURNAL).exists() and not list(d3.glob("restore-rollback-*")))
 
+    def interrupt_result(original, path, value):
+        if Path(path).name == restore.RESULT:
+            raise OSError("result temporarily unwritable")
+        return original(path, value)
+
+    for apply_fails in (False, True):
+        folder = root / ("interrupted-result-" + str(apply_fails))
+        make_data(folder, ["A"], marker="backup")
+        source = take_backup(folder)
+        make_data(folder, ["A", "B"], marker="current")
+        restore.stage(source, folder)
+        original_write = restore._write_json_atomic
+        fault = (lambda step: (_ for _ in ()).throw(OSError("apply interrupted"))) if apply_fails else None
+        with mock.patch.object(restore, "_FAULT", fault), mock.patch.object(
+            restore, "_write_json_atomic", side_effect=lambda *args: interrupt_result(original_write, *args)
+        ):
+            try:
+                restore.apply_pending(folder)
+            except OSError:
+                pass
+        result = restore.apply_pending(folder)
+        expected_status, expected_marker = ("rolled_back", "current") if apply_fails else ("applied", "backup")
+        check("recover interrupted result " + expected_status,
+              result["status"] == expected_status and marker(folder) == expected_marker
+              and not (folder / restore.JOURNAL).exists())
+
     # --- operation_log.db 进备份但恢复时保留当前操作记录 ---
     d4 = root / "d4"
     make_data(d4, ["Z"], marker="old")

@@ -79,6 +79,15 @@ class BackupTests(unittest.TestCase):
 class PdaTests(unittest.TestCase):
     def setUp(self):self.f=Fixture();self.f.pair()
     def tearDown(self):self.f.close()
+
+    def test_scan_audit_keeps_paired_device_and_raw_code(self):
+        f = self.f
+        result = f.http_call('/api/item/scan', {'sid': f.sid, 'batch_id': f.batch['id'], 'code': 'A', 'qty': 1},
+                             {'X-Request-ID': '6' * 32})[1]
+        self.assertTrue(result['ok'])
+        row = f.server.STORE.db.execute("SELECT action,raw_code,device,scan_at FROM scan_audit ORDER BY id DESC LIMIT 1").fetchone()
+        self.assertEqual((row['action'], row['raw_code'], row['device']), ('scan', 'A', 'PDA:PDA-test'))
+        self.assertTrue(row['scan_at'])
     def test_pairing_expiry_one_use_cookie_and_revoke(self):
         f=self.f;p=f.host.pairing();pcode=p['code'];f.host.pair_until=time.time()-1
         self.assertFalse(f.http_call('/api/pda/pair',{'code':pcode,'name':'x'})[1]['ok'])

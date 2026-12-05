@@ -350,11 +350,30 @@ class OtherReceiptModeTests(unittest.TestCase):
         self.assertEqual(fresh['snapshot']['joint_allocation'], p['snapshot']['joint_allocation'])
         self.assertNotEqual(fresh['fingerprint'], p['fingerprint'])
         state = t.s.state(t.sid); stage = next(s for s in state['stages'] if s['sid'] == sid)
-        self.assertTrue(stage['can_submit']); self.assertFalse(stage['can_cancel'])
+        self.assertTrue(stage['can_submit']); self.assertTrue(stage['can_cancel'])
         self.assertEqual(stage['jobs'][0]['closure']['result'], 'erp_not_created')
         with self.assertRaisesRegex(InboundError, '结案'): t.s.inbound.create(sid, p['fingerprint'], '1', mode=stage['mode'])
         self.assertEqual(t.j.creates, 0)
         self.assertEqual(t.s.inbound.create(sid, fresh['fingerprint'], '1', mode=stage['mode'])['status'], 'complete')
+
+    def test_joint_closed_no_order_allocation_can_be_reassigned(self):
+        from joint_receipt_test import JointTest
+        t = JointTest(); t.setUp(); self.addCleanup(t.tearDown)
+        t.batch('SF1'); t.add('A', 1); allow_scope(t.j)
+        stage = t.plan()['stages'][0]
+        sid = stage['sid']
+        preview = t.s.inbound.preview(sid, '1')
+        with patch.object(PurchaseInAPI, 'create', side_effect=TimeoutError('offline no order')):
+            with self.assertRaises(InboundError):
+                t.s.inbound.create(sid, preview['fingerprint'], '1', mode=stage['mode'])
+        job = t.s.store.inbound_jobs(sid)[0]
+        rec = InboundReconciliation(t.s.inbound, 'joint')
+        rec.close(sid, job['id'], evidence(rec.preview(sid, job['id'])))
+        state = t.change('cancel', stage_sid=sid)
+        self.assertEqual(state['batches'][0]['lines'][0]['available'], 1)
+        self.assertTrue(state['stages'][0]['cancelled'])
+        self.assertFalse(state['stages'][0]['can_submit'])
+        self.assertEqual(state['stages'][0]['jobs'][0]['closure']['result'], 'erp_not_created')
 
     def test_watch_preserves_closed_history_but_does_not_count_it_as_active(self):
         import purchase_watch_test

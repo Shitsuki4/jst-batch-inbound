@@ -356,11 +356,14 @@ class DeleteTests(unittest.TestCase):
         r = f.call('/api/batch/rename', {'batch_id': bid, 'tracking_no': 'NEW-3'})
         self.assertTrue(r['ok'], r)
         self.assertEqual(events_after(st, m), [], '已停录时改单号不应擅自开始录像')
-        # 删除物流单仍停录（行为不变）
+        # 删除其他物流单不能打断当前录像，删除正在录制的物流单才停录。
         r = f.call('/api/tracking/scan', {'sid': sid2, 'tracking_no': 'NEW-3'})
         self.assertTrue(r['ok'], r)
         m = mark(st)
         r = f.call('/api/batch/del', {'batch_id': other['id'], 'sid': sid2})
+        self.assertTrue(r['ok'], r)
+        self.assertEqual(events_after(st, m), [])
+        r = f.call('/api/batch/del', {'batch_id': bid, 'sid': sid2})
         self.assertTrue(r['ok'], r)
         self.assertEqual([k for k, _ in events_after(st, m)], ['stop'])
 
