@@ -26,7 +26,7 @@
   #define OutputDir "..\dist\installer"
 #endif
 #ifndef AppVersion
-  #define AppVersion "4.1.15"
+  #define AppVersion "4.1.16"
 #endif
 #ifdef UpgradeOnly
   #ifndef ReqFfmpegSha

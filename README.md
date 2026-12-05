@@ -3,7 +3,7 @@
 面向仓库收货台的 Windows 桌面工具：扫物流单号、扫商品条码，自动对照聚水潭采购单统计实收，
 一键生成入库单；同时按物流单号自动录制开箱视频，方便售后举证。
 
-当前版本：**4.1.15**　·　[下载最新版](https://github.com/Shitsuki4/jst-batch-inbound/releases)
+当前版本：**4.1.16**　·　[下载最新版](https://github.com/Shitsuki4/jst-batch-inbound/releases)
 
 ## 功能
 
@@ -113,6 +113,13 @@ CI（[`build-desktop-exe.yml`](.github/workflows/build-desktop-exe.yml)）会构
 `desktop/sign-release.ps1`。证书只在 runner 临时目录中使用并在 job 结束前删除；PR、普通手动构建和未配置环境的发布继续使用现有未签名流程，PR job 不读取发布签名 secrets。
 
 ## 版本记录
+
+### 4.1.16
+
+- 备份现在按本机归属检查，恢复操作会拦截排队中的扫码写入，重启可以继续完成恢复或回滚。
+- 同一库存明细的盘点按顺序提交。联合收货会重新核对可分配数量，取消的分配无法继续开单，已删除的批次也无法继续扫码。
+- 入库请求中断后可核查原单，已有草稿可补登记物流备注。多台独立电脑同时为同一包裹提交仍可能重复生成草稿。
+- 修复 PDA 扫码流水、录像停录、物流查询、导出文件、便携版数据导入和 Tailscale 注销的问题。
 
 ### 4.1.15
 
